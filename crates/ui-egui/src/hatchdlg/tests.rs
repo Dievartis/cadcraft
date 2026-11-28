@@ -6,6 +6,42 @@ use serde_json::json;
 
 use super::*;
 
+#[test]
+fn captured_tile_keeps_l_segments_and_excludes_outside_line() {
+    use cadcraft_doc::{Common, Line};
+    use cadcraft_engine::geom::Vec3;
+    let mut app = CadApp::new(Session::new(), Services::default());
+    for (a, b) in [([2., 2.], [2., 6.]), ([2., 2.], [5., 2.]), ([20., 20.], [27., 20.])] {
+        app.session.doc_mut().unwrap().add(&Space::Model, Common::default(), EntityKind::Line(Line {
+            a: Vec3::new(a[0], a[1], 0.), b: Vec3::new(b[0], b[1], 0.),
+        })).unwrap();
+    }
+    open_create(&mut app, false);
+    app.hatch_dlg.as_mut().unwrap().capture_tile = true;
+    start_pick(&mut app, PickMode::TileRect);
+    for point in [Vec2::new(0., 0.), Vec2::new(10., 10.)] {
+        app.session.input(cadcraft_engine::Input::Point(point)).unwrap();
+    }
+    resume(&mut app);
+    let (_, text) = app.hatch_dlg.as_ref().unwrap().custom.as_ref().unwrap().encode().unwrap();
+    assert!(text.contains(",3,-7"), "horizontal L segment must repeat every 10 units: {text}");
+    assert!(text.contains(",4,-6"), "vertical L segment must repeat every 10 units: {text}");
+    assert!(!text.contains(",7,-3"), "outside segment must be excluded");
+}
+
+#[test]
+fn tile_corners_do_not_require_closed_boundaries() {
+    let mut app = CadApp::new(Session::new(), Services::default());
+    open_create(&mut app, false);
+    start_pick(&mut app, PickMode::TileRect);
+    assert!(app.session.prompt_text().contains("first corner"));
+    app.session.input(cadcraft_engine::Input::Point(Vec2::new(20.0, 30.0))).unwrap();
+    assert!(app.session.prompt_text().contains("opposite corner"));
+    app.session.input(cadcraft_engine::Input::Point(Vec2::new(40.0, 50.0))).unwrap();
+    assert!(app.session.running.is_none());
+    assert_eq!(app.session.hatch_picks.as_ref().unwrap().points.len(), 2);
+}
+
 fn session_with_rect() -> (Session, Handle) {
     let mut s = Session::new();
     let r = s.execute("rectang", &json!({ "p1": [0, 0], "p2": [10, 10] })).unwrap();

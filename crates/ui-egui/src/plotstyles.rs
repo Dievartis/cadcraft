@@ -151,9 +151,25 @@ fn used_aci_colors(d: &Drawing) -> BTreeSet<u8> {
 /// in the manager so the user can audit mixed indexed/RGB drawings.
 fn used_true_colors(d: &Drawing) -> BTreeSet<(u8, u8, u8)> {
     let mut colors = BTreeSet::new();
-    for entity in d.model.iter().chain(d.layouts.iter().flat_map(|layout| layout.entities.iter())) {
-        if let Color::True(rgb) = entity.common.color {
+    let mut add = |entity: &Entity| {
+        let color = match entity.common.color {
+            Color::ByLayer => d.layer(&entity.common.layer).map(|layer| layer.color),
+            color => Some(color),
+        };
+        if let Some(Color::True(rgb)) = color {
             colors.insert((rgb.0, rgb.1, rgb.2));
+        }
+    };
+    for entity in d.model.iter().chain(d.layouts.iter().flat_map(|layout| layout.entities.iter())) {
+        add(entity);
+        // Block definitions are not entities in model space, but their direct RGB colours are
+        // visible through INSERTs and must be auditable in a colour-dependent plot style.
+        if let EntityKind::Insert(insert) = &entity.kind
+            && let Some(block) = d.block(&insert.block)
+        {
+            for child in block.entities.iter() {
+                add(child);
+            }
         }
     }
     colors
@@ -375,6 +391,18 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
         }
         let used_colors = if table.is_color_dependent() { used_aci_colors(d) } else { BTreeSet::new() };
         let true_colors = if table.is_color_dependent() { used_true_colors(d) } else { BTreeSet::new() };
+        if !named && !true_colors.is_empty() {
+            ui.separator();
+            ui.label(crate::tl!("True colors used in the drawing"));
+            ui.horizontal_wrapped(|ui| {
+                for (r, g, b) in &true_colors {
+                    let color = egui::Color32::from_rgb(*r, *g, *b);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    swatch_at(ui, rect, color);
+                    ui.label(format!("#{r:02X}{g:02X}{b:02X} ({r},{g},{b})"));
+                }
+            });
+        }
         // Selection is keyed by style name, never by its displayed row position.
         let mut rows: Vec<_> = table.styles.iter().collect();
         if !named && state.only_used {
@@ -669,18 +697,6 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
                 }
             });
         });
-        if !named && state.only_used && !true_colors.is_empty() {
-            ui.separator();
-            ui.label(crate::tl!("True colors used in the drawing"));
-            ui.horizontal_wrapped(|ui| {
-                for (r, g, b) in true_colors {
-                    let color = egui::Color32::from_rgb(r, g, b);
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    swatch_at(ui, rect, color);
-                    ui.label(format!("#{r:02X}{g:02X}{b:02X}"));
-                }
-            });
-        }
         ctx.data_mut(|d| d.insert_persisted(state_id, columns));
         if named {
             ui.separator();

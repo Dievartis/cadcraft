@@ -326,7 +326,7 @@ pub fn ok_call(st: &HatchDlgState) -> Option<(&'static str, Value)> {
 /// Take a HATCHPICK's picks into the dialog (Hatch picks are taken by `resume`).
 pub fn merge_picks(st: &mut HatchDlgState, picks: HatchPicks) {
     match picks.mode {
-        PickMode::Points | PickMode::Objects => {
+        PickMode::Points | PickMode::TileRect | PickMode::Objects => {
             st.points.extend(picks.points.iter().map(|q| [q.x, q.y]));
             for h in picks.handles {
                 if !st.handles.contains(&h) {
@@ -390,6 +390,7 @@ pub fn start_pick(app: &mut CadApp, mode: PickMode) {
     app.start("hatchpick");
     let kw = match mode {
         PickMode::Points => "Points",
+        PickMode::TileRect => "TileRect",
         PickMode::Objects => "Objects",
         PickMode::Origin => "oRigin",
         PickMode::Hatch => "Hatch",
@@ -422,7 +423,7 @@ pub fn resume(app: &mut CadApp) {
         next.space = st.space.clone();
         st = next;
     } else if let Some(p) = picks {
-        if st.capture_tile && mode == PickMode::Points {
+        if st.capture_tile && mode == PickMode::TileRect {
             if p.points.len() >= 2 {
                 let dx = (p.points[1].x - p.points[0].x).abs().max(1e-6);
                 let dy = (p.points[1].y - p.points[0].y).abs().max(1e-6);
@@ -583,7 +584,7 @@ fn custom_pattern_ui(ui: &mut egui::Ui, custom: &mut Option<CustomPattern>, capt
         // The two corners become the horizontal and vertical repeat steps.
         // The normal boundary picker remains available separately.
         *capture_tile = true;
-        *action = Action::Pick(PickMode::Points);
+        *action = Action::Pick(PickMode::TileRect);
     }
     let name = ui.label(crate::tl!("Pattern name"));
     ui.add(egui::TextEdit::singleline(&mut draft.name).char_limit(31)).labelled_by(name.id);
