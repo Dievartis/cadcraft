@@ -1,7 +1,7 @@
 name: CADCraft Debug Windows
 on:
   push:
-    branches: [reprise/cadcraft-debug-01]
+    branches: [reprise/cadcraft-debug-01, test/hachures-preview-0.10]
   workflow_dispatch:
 permissions:
   contents: read

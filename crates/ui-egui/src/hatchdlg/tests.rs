@@ -662,3 +662,32 @@ fn save_pattern_without_applying_it_then_use_it_in_a_new_drawing() {
             .any(|e| matches!(&e.kind, EntityKind::Hatch(h) if h.pattern=="UNAPPLIED_TILE_TEST" && h.pattern_lines.len()==1))
     );
 }
+
+#[test]
+fn gallery_filters_by_description_and_selects_the_pattern_in_list_view() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let mut session = Session::new();
+    session.execute("hatch.patterns", &json!({"text":"*GALLERY_TEST, Quarry sample\n0,0,0,0,1\n"})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(360., 420.)).build_ui_state(
+        |ui, selected: &mut String| {
+            if let Some(name) = crate::palettes::patterns::manager(ui, selected) {
+                *selected = name;
+            }
+        },
+        String::new(),
+    );
+    h.get_by_label("Filter").click();
+    h.run_steps(3);
+    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.run_steps(2);
+    h.get_by_role(egui::accesskit::Role::TextInput).type_text("quarry");
+    h.run_steps(3);
+    assert!(h.query_by_label("ANSI31").is_none());
+    h.get_by_role(egui::accesskit::Role::ComboBox).click();
+    h.run_steps(3);
+    h.get_by_label("List").click();
+    h.run_steps(3);
+    h.get_by_label("GALLERY_TEST").click();
+    h.run_steps(3);
+    assert_eq!(h.state(), "GALLERY_TEST");
+}
