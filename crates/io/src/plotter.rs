@@ -142,7 +142,17 @@ fn svg(d: &Drawing, space: &Space, opts: &Value) -> Result<Vec<u8>> {
     let Space::Model = space else {
         let (sheet, page) = sheet(d, space, &o)?;
         let transparency = o.plot_transparency.unwrap_or(page.plot_transparency);
-        return Ok(crate::svg::export_window_from(d, space, Some(sheet.bounds()), transparency, o.document.as_deref()).into_bytes());
+        let options = cadcraft_render::Options {
+            transparency,
+            lineweights: o.lineweights.unwrap_or(page.lineweights),
+            plot_style_table: cadcraft_doc::plot_style_table(d, &page.plot_style_table).map(Arc::new),
+            ..Default::default()
+        };
+        let list = cadcraft_render::build_plot(d, space, &options);
+        let bounds = sheet.bounds();
+        let pixels_per_unit = 3200.0 / bounds.width().max(bounds.height()).max(1e-9);
+        let images = crate::underlay_plot::images(d, &list, o.document.as_deref(), pixels_per_unit, None);
+        return Ok(crate::svg::export_list_over(&list, Some(bounds), &images).into_bytes());
     };
     // Model space as plotted: the plot style table, lineweights, and the table's ends, joins and
     // fills at the scale that fits the window (or the extents) on the device's paper.

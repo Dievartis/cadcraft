@@ -32,6 +32,12 @@ fn pasting_a_group_keeps_a_separate_group_of_its_new_members() {
     s.execute("copyclip", &json!({ "handles": members })).unwrap();
     s.execute("pasteclip", &json!({ "at": [40, 0] })).unwrap();
     let d = s.doc().unwrap();
+    let reopened = cadcraft_io::read_dxf(cadcraft_io::write_dxf(d).as_bytes()).unwrap();
+    assert_eq!(reopened.groups.len(), 2);
+    for group in &d.groups {
+        let saved = reopened.groups.iter().find(|g| g.name == group.name).unwrap();
+        assert_eq!(saved.members, group.members);
+    }
     assert_eq!(d.groups.len(), 2);
     assert_eq!(d.groups[0].members, handles[..2]);
     assert_ne!(d.groups[0].name, d.groups[1].name);

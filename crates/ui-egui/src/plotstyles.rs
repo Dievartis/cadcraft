@@ -4,7 +4,7 @@
 //! The dialog reads the drawing and changes it only through STYLESMANAGER and PAGESETUP
 //! (`app.run`), so every edit is undoable and scriptable.
 
-use cadcraft_color::{Color, aci_rgb};
+use cadcraft_color::{Color, Rgb, aci_rgb};
 use cadcraft_doc::{Drawing, Entity, EntityKind};
 use egui::RichText;
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use crate::{CadApp, Pick};
 
 /// Open the dockable panel for a typed or menu-invoked STYLESMANAGER (no parameters).
 pub fn route(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
-    if !params.is_null() || id != "stylesmanager" {
+    if !params.is_null() || !matches!(id, "stylesmanager" | "plottermanager") {
         return None;
     }
     Some(crate::docking::command(app, false, &json!({"operation": "open", "panel": "plotStyles"})))
@@ -67,7 +67,7 @@ fn text_width(ui: &egui::Ui, text: &str) -> f32 {
 
 // An ACI index is used only when an actual entity resolves to that exact index.
 // RGB colours remain RGB: no nearest-index approximation.
-fn used_aci_colors(d: &Drawing) -> BTreeSet<u8> {
+fn drawing_colors(d: &Drawing) -> (BTreeSet<u8>, BTreeSet<String>) {
     fn resolved(d: &Drawing, e: &Entity, inherited_layer: Option<&str>, inherited_block: Color) -> Color {
         let layer_name = if e.common.layer == "0" { inherited_layer.unwrap_or(&e.common.layer) } else { &e.common.layer };
         let layer_color = d.layer(layer_name).map(|l| l.color).unwrap_or(Color::Index(7));
@@ -79,8 +79,22 @@ fn used_aci_colors(d: &Drawing) -> BTreeSet<u8> {
     }
     struct VisitState {
         used: BTreeSet<u8>,
+        rgb: BTreeSet<String>,
         stack: Vec<String>,
         visited: HashSet<(String, String, String)>,
+    }
+    impl VisitState {
+        fn record(&mut self, color: Color) {
+            match color {
+                Color::Index(i) if i > 0 => {
+                    self.used.insert(i);
+                }
+                Color::True(rgb) => {
+                    self.rgb.insert(rgb.hex().to_ascii_uppercase());
+                }
+                _ => {}
+            }
+        }
     }
     fn visit(d: &Drawing, e: &Entity, inherited_layer: Option<&str>, inherited_block: Color, state: &mut VisitState, depth: usize) {
         if depth > 64 {
@@ -118,24 +132,16 @@ fn used_aci_colors(d: &Drawing) -> BTreeSet<u8> {
                         Color::ByBlock => color,
                         c => c,
                     };
-                    if let Color::Index(i) = effective
-                        && i > 0
-                    {
-                        state.used.insert(i);
-                    }
+                    state.record(effective);
                 }
             }
             EntityKind::AttDef(_) => {} // Definitions do not draw as independent objects.
             _ => {
-                if let Color::Index(i) = color
-                    && i > 0
-                {
-                    state.used.insert(i);
-                }
+                state.record(color);
             }
         }
     }
-    let mut state = VisitState { used: BTreeSet::new(), stack: Vec::new(), visited: HashSet::new() };
+    let mut state = VisitState { used: BTreeSet::new(), rgb: BTreeSet::new(), stack: Vec::new(), visited: HashSet::new() };
     for e in d.model.iter() {
         visit(d, e, None, Color::Index(7), &mut state, 0);
     }
@@ -144,35 +150,7 @@ fn used_aci_colors(d: &Drawing) -> BTreeSet<u8> {
             visit(d, e, None, Color::Index(7), &mut state, 0);
         }
     }
-    state.used
-}
-
-/// True colours remain RGB values and have no ACI row in a CTB. Keep them visible
-/// in the manager so the user can audit mixed indexed/RGB drawings.
-fn used_true_colors(d: &Drawing) -> BTreeSet<(u8, u8, u8)> {
-    let mut colors = BTreeSet::new();
-    let mut add = |entity: &Entity| {
-        let color = match entity.common.color {
-            Color::ByLayer => d.layer(&entity.common.layer).map(|layer| layer.color),
-            color => Some(color),
-        };
-        if let Some(Color::True(rgb)) = color {
-            colors.insert((rgb.0, rgb.1, rgb.2));
-        }
-    };
-    for entity in d.model.iter().chain(d.layouts.iter().flat_map(|layout| layout.entities.iter())) {
-        add(entity);
-        // Block definitions are not entities in model space, but their direct RGB colours are
-        // visible through INSERTs and must be auditable in a colour-dependent plot style.
-        if let EntityKind::Insert(insert) = &entity.kind
-            && let Some(block) = d.block(&insert.block)
-        {
-            for child in block.entities.iter() {
-                add(child);
-            }
-        }
-    }
-    colors
+    (state.used, state.rgb)
 }
 
 fn style_aci(name: &str) -> Option<u8> {
@@ -254,6 +232,7 @@ pub fn panel(app: &mut CadApp, ui: &mut egui::Ui) {
     let action = content(app, ui);
     for (cmd, params) in action {
         match cmd {
+            "-plottermanager" => app.start("-plottermanager"),
             "plotstyle.import" => {
                 let result = app.pick_then(Pick::PlotStyleOpen, |app, path| {
                     app.run("stylesmanager", json!({ "action": "load", "path": path }))?;
@@ -320,6 +299,9 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
     egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 }).show(ui, |ui| {
         ui.set_min_height(ui.available_height());
         ui.horizontal(|ui| {
+            if ui.button(crate::tl!("Plotter configurations")).clicked() {
+                action.push(("-plottermanager", Value::Null));
+            }
             ui.label(crate::tl!("Plot style table"));
             craft_ui::ComboBox::from_id_salt("pstyle_table").selected_text(sel.as_str()).width(200.0).show_ui(ui, |ui| {
                 for n in &names {
@@ -389,24 +371,17 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
         if !in_drawing {
             ui.label(RichText::new(crate::tl!("A built-in table: editing it keeps an edited copy in the drawing.")).color(t.text_faint));
         }
-        let used_colors = if table.is_color_dependent() { used_aci_colors(d) } else { BTreeSet::new() };
-        let true_colors = if table.is_color_dependent() { used_true_colors(d) } else { BTreeSet::new() };
-        if !named && !true_colors.is_empty() {
-            ui.separator();
-            ui.label(crate::tl!("True colors used in the drawing"));
-            ui.horizontal_wrapped(|ui| {
-                for (r, g, b) in &true_colors {
-                    let color = egui::Color32::from_rgb(*r, *g, *b);
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    swatch_at(ui, rect, color);
-                    ui.label(format!("#{r:02X}{g:02X}{b:02X} ({r},{g},{b})"));
-                }
-            });
-        }
-        // Selection is keyed by style name, never by its displayed row position.
-        let mut rows: Vec<_> = table.styles.iter().collect();
+        let (indexed, rgb_names) = if named { Default::default() } else { drawing_colors(d) };
+        let is_used = |name: &str| style_aci(name).is_some_and(|i| indexed.contains(&i)) || rgb_names.contains(name);
+        let additional: Vec<_> = rgb_names
+            .iter()
+            .filter(|name| table.by_name(name).is_none())
+            .filter_map(|name| Rgb::parse_hex(name))
+            .map(|rgb| table.rgb_style(rgb))
+            .collect();
+        let mut rows: Vec<_> = table.styles.iter().chain(&additional).collect();
         if !named && state.only_used {
-            rows.retain(|style| style_aci(&style.name).is_some_and(|index| used_colors.contains(&index)));
+            rows.retain(|style| is_used(&style.name));
         }
         macro_rules! sort_key {
             ($style:expr, $col:expr) => {
@@ -417,7 +392,7 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
                     3 => format!("{:03}", $style.screening),
                     4 => $style.linetype.clone().unwrap_or_default().to_lowercase(),
                     5 => format!("{:05}", $style.lineweight.unwrap_or(0)),
-                    6 => format!("{}", u8::from(style_aci(&$style.name).is_some_and(|i| used_colors.contains(&i)))),
+                    6 => format!("{}", u8::from(is_used(&$style.name))),
                     _ => $style.name.to_lowercase(),
                 }
             };
@@ -453,7 +428,7 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
             rows.sort_by_key(|st| positions.get(st.name.as_str()).copied().unwrap_or(usize::MAX));
         }
         // Remove names deleted from the table so a later batch edit cannot recreate them.
-        let current_names: BTreeSet<String> = table.styles.iter().map(|st| st.name.clone()).collect();
+        let current_names: BTreeSet<String> = table.styles.iter().chain(&additional).map(|st| st.name.clone()).collect();
         state.selected.retain(|name| current_names.contains(name));
         let count = 7;
         let (state_id, mut columns) = column_state(&ctx, named);
@@ -565,7 +540,8 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
                             };
                             cell(ui, widths[0], |ui| {
                                 let index = style_aci(&st.name).map(usize::from).unwrap_or(7);
-                                swatch(ui, aci_swatch(index));
+                                let rgb = st.name.strip_prefix('#').and_then(Rgb::parse_hex).filter(|_| !named);
+                                swatch(ui, rgb.map(|c| egui::Color32::from_rgb(c.0, c.1, c.2)).unwrap_or_else(|| aci_swatch(index)));
                                 ui.add(egui::Label::new(&st.name).truncate());
                             });
                             cell(ui, widths[1], |ui| {
@@ -576,7 +552,7 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
                                 if response.hovered() {
                                     ui.painter().rect_filled(rect, 2.0, ui.visuals().widgets.hovered.bg_fill);
                                 }
-                                let index_rgb = style_aci(&st.name).map(|i| aci_rgb(i));
+                                let index_rgb = style_aci(&st.name).map(aci_rgb).or_else(|| st.name.strip_prefix('#').and_then(Rgb::parse_hex));
                                 let shown_rgb =
                                     st.color.or_else(|| (table.name.eq_ignore_ascii_case(cadcraft_doc::DEFAULT_CTB)).then_some(index_rgb).flatten());
                                 if let Some(rgb) = shown_rgb {
@@ -603,7 +579,7 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
                                 let response = response.on_hover_text(st.color.map(|c| format!("RGB : {}", c.hex())).unwrap_or_else(|| {
                                     index_rgb.map_or_else(
                                         || crate::tl!("Object color").to_owned(),
-                                        |_c| format!("ACI : {:03}", style_aci(&st.name).unwrap_or(0)),
+                                        |c| style_aci(&st.name).map_or_else(|| c.hex(), |i| format!("ACI : {i:03}")),
                                     )
                                 }));
                                 egui::Popup::from_toggle_button_response(&response)
@@ -627,7 +603,10 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
                             });
                             cell(ui, widths[2], |ui| {
                                 let mut gray = st.grayscale;
-                                if ui.checkbox(&mut gray, "").on_hover_text(crate::tl!("Print in grayscale")).changed() {
+                                let name = format!("{} {}", crate::tl!("Print in grayscale"), st.name);
+                                let checkbox = ui.checkbox(&mut gray, "").on_hover_text(&name);
+                                checkbox.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, checkbox.enabled(), gray, &name));
+                                if checkbox.changed() {
                                     edit("grayscale", json!(gray));
                                 }
                             });
@@ -678,8 +657,8 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
                             drop(edit);
                             if !named {
                                 cell(ui, widths[6], |ui| {
-                                    if style_aci(&st.name).is_some_and(|i| used_colors.contains(&i)) {
-                                        ui.label("✓").on_hover_text(crate::tl!("Color used by at least one object"));
+                                    if is_used(&st.name) {
+                                        ui.label(crate::tl!("Yes")).on_hover_text(crate::tl!("Color used by at least one object"));
                                     }
                                 });
                             }
@@ -714,4 +693,65 @@ fn content(app: &mut CadApp, ui: &mut egui::Ui) -> Action {
     set_temp(&ctx, "pstyle_sel", sel);
     set_temp(&ctx, "pstyle_new", new_style);
     action
+}
+
+#[cfg(test)]
+mod rgb_tests {
+    use super::*;
+    use cadcraft_doc::{Common, Line, Space};
+    use cadcraft_geom::Vec3;
+
+    #[test]
+    fn exact_rgb_style_reaches_the_preview_and_export() {
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        for (x, rgb) in [(0., Rgb(52, 120, 182)), (20., Rgb(52, 120, 183))] {
+            app.session
+                .doc_mut()
+                .unwrap()
+                .add(
+                    &Space::Model,
+                    Common { color: Color::True(rgb), ..Default::default() },
+                    EntityKind::Line(Line { a: Vec3::new(x, 0., 0.), b: Vec3::new(x + 10., 10., 0.) }),
+                )
+                .unwrap();
+        }
+        assert!(route(&mut app, "plottermanager", &Value::Null).unwrap().is_ok());
+        let (_, names) = drawing_colors(app.session.doc().unwrap());
+        assert!(names.contains("#3478B6") && names.contains("#3478B7"));
+        let table = cadcraft_doc::DEFAULT_CTB;
+        use egui_kittest::kittest::Queryable;
+        let mut ui = egui_kittest::Harness::builder().with_accessibility_check(false).with_size(egui::vec2(1600., 800.)).build_ui_state(
+            |ui, app: &mut CadApp| {
+                set_temp(ui.ctx(), "pstyle_sel", cadcraft_doc::DEFAULT_CTB.to_owned());
+                panel(app, ui);
+            },
+            app,
+        );
+        ui.get_by_label("Show only colors used in the current drawing").click();
+        ui.run();
+        ui.get_by_label("Print in grayscale #3478B6").click();
+        ui.run();
+        let app = ui.state_mut();
+        let edited = cadcraft_doc::plot_style_table(app.session.doc().unwrap(), table).unwrap();
+        assert!(edited.by_name("#3478B6").unwrap().grayscale);
+        assert!(edited.by_name("#3478B7").is_none());
+        app.run(
+            "stylesmanager",
+            json!({"action":"set","name":table,"style":{"name":"#3478B6","color":"#bf1460","grayscale":false,"lineweight":1.0}}),
+        )
+        .unwrap();
+        let d = app.session.doc().unwrap();
+        let preview = cadcraft_io::plotter::plot(d, &Space::Model, &json!({"output":"png","plotStyleTable":table,"resolution":100})).unwrap();
+        assert!(image::load_from_memory(&preview).unwrap().into_rgb8().pixels().any(|p| p.0 == [191, 20, 96]));
+        let pdf = cadcraft_io::plotter::plot(d, &Space::Model, &json!({"output":"pdf","plotStyleTable":table,"lineweights":true})).unwrap();
+        let path = std::env::temp_dir().join(format!("cadcraft-rgb-{}.pdf", std::process::id()));
+        std::fs::write(&path, pdf).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let (_, _, rgba) = cadcraft_io::pdf_read::render_page(&saved, 1, 1200).unwrap();
+        assert!(rgba.chunks_exact(4).any(|c| c[..3] == [191, 20, 96]), "printed PDF colour");
+        let bytes = cadcraft_io::plotter::plot(d, &Space::Model, &json!({"output":"svg","plotStyleTable":table})).unwrap();
+        let svg = String::from_utf8(bytes).unwrap().to_lowercase();
+        assert!(svg.contains("#bf1460") && svg.contains("#3478b7") && !svg.contains("#3478b6"), "{svg}");
+    }
 }

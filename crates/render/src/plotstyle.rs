@@ -2,7 +2,7 @@
 //!
 //! Plots (PDF) and layouts shown with "Display plot styles" (screen, PNG and SVG) draw each
 //! object with the plot style that applies to it. In a colour-dependent table that is the style
-//! of the object's index colour; a true colour uses the style of its nearest index colour. In a
+//! of the object's index colour; a true colour uses its exact override when present, otherwise its nearest index colour. In a
 //! named table it is the object's PlotStyle property: a style name, `ByLayer` (the layer's
 //! style; layer 0 inside a block takes the reference's layer) or `ByBlock` (the block
 //! reference's); names the table lacks print as `Normal`. The
@@ -20,6 +20,7 @@ pub(crate) struct Styler {
     table: std::sync::Arc<PlotStyleTable>,
     /// Per style: `None` keeps the object's linetype; `Some(None)` draws continuous;
     /// `Some(Some(lt))` uses `lt`.
+    rgb_indices: std::collections::HashMap<Rgb, usize>,
     linetypes: Vec<Option<Option<Linetype>>>,
 }
 
@@ -41,7 +42,9 @@ impl Styler {
                 Some((!found.pattern.is_empty()).then_some(found))
             })
             .collect();
-        Styler { table, linetypes }
+        let rgb_indices =
+            table.styles.iter().enumerate().skip(cadcraft_doc::CTB_STYLES).filter_map(|(i, s)| Rgb::parse_hex(&s.name).map(|rgb| (rgb, i))).collect();
+        Styler { table, linetypes, rgb_indices }
     }
 
     /// Whether styles are picked by name.
@@ -72,6 +75,11 @@ impl Styler {
     fn index(&self, ink: Ink, named: Option<usize>) -> Option<usize> {
         if self.is_named() {
             return named.filter(|i| *i < self.table.styles.len());
+        }
+        if ink.aci == 0
+            && let Some(i) = self.rgb_indices.get(&ink.rgb)
+        {
+            return Some(*i);
         }
         let aci = if ink.aci == 0 { nearest_aci(ink.rgb) } else { ink.aci };
         let i = usize::from(aci).checked_sub(1)?;

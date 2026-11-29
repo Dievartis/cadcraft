@@ -99,7 +99,7 @@ fn shape(d: &Drawing, el: &cadcraft_doc::DashElement, scale: f64) -> Option<Shap
     let style = el.style.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
     let file = d.text_style(style).map_or_else(|| style.to_string(), |ts| ts.font.clone());
     if number == 1 && file.eq_ignore_ascii_case(cadcraft_doc::library::INSULATION_SHAPE_FILE) {
-        return insulation_shape(el.scale * scale);
+        return insulation_shape(el.scale * scale, el.length.abs() * scale);
     }
     let font = cadcraft_fonts::shx::find(&file)?;
     let glyph = font.glyph(number, false)?;
@@ -111,33 +111,29 @@ fn shape(d: &Drawing, el: &cadcraft_doc::DashElement, scale: f64) -> Option<Shap
     Some(Shaped { strokes, width: glyph.advance.x * k, ..Shaped::default() })
 }
 
-/// Original insulation motif. Each repeat is a pointed top flowing into a
-/// rounded U-shaped bottom and back to the next top point. Two cubic halves
-/// keep the joins continuous while matching the conventional batt symbol.
-fn insulation_shape(thickness: f64) -> Option<Shaped> {
-    if !thickness.is_finite() || thickness <= 0.0 {
+/// Alternating rounded caps on a half-pitch stagger joined by sloping flanks.
+fn insulation_shape(thickness: f64, repeat: f64) -> Option<Shaped> {
+    if !thickness.is_finite() || thickness <= 0.0 || !repeat.is_finite() || repeat <= 0.0 {
         return None;
     }
-    let period = 1.5;
-    let cubic = |t: f64, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2| {
-        let u = 1.0 - t;
-        p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
-    };
-    let top = Vec2::new(0.0, 0.5);
-    let bottom = Vec2::new(period * 0.5, -0.5);
-    let next = Vec2::new(period, 0.5);
-    let stroke = (0..=96)
-        .map(|i| {
-            let t = f64::from(i) / 96.0;
-            let p = if t <= 0.5 {
-                cubic(t * 2.0, top, Vec2::new(period * 0.12, 0.5), Vec2::new(period * 0.32, -0.5), bottom)
-            } else {
-                cubic((t - 0.5) * 2.0, bottom, Vec2::new(period * 0.68, -0.5), Vec2::new(period * 0.88, 0.5), next)
-            };
-            p * thickness
-        })
-        .collect();
-    Some(Shaped { strokes: vec![stroke], width: 1.5 * thickness, ..Shaped::default() })
+    // Older drawings store a wider dash period. Fit whole loops into that period
+    // so adjoining shape placements meet without changing the saved linetype.
+    let count = (repeat / (0.35 * thickness)).round().clamp(1., 32.) as usize;
+    let pitch = repeat / count as f64;
+    let radius = (0.49 * pitch).min(0.24 * thickness);
+    let center_y = thickness * 0.5 - radius;
+    let mut stroke = Vec::new();
+    for i in 0..count {
+        let x = (i as f64 + 0.5) * pitch;
+        for (cx, cy, sign) in [(x, center_y, 1.), (x + 0.5 * pitch, -center_y, -1.)] {
+            for step in 0..=16 {
+                let angle = std::f64::consts::PI * step as f64 / 16.;
+                stroke.push(Vec2::new(cx - radius * angle.cos(), cy + sign * radius * angle.sin()));
+            }
+        }
+    }
+    stroke.push(Vec2::new(repeat + 0.5 * pitch - radius, center_y));
+    Some(Shaped { strokes: vec![stroke], width: repeat, ..Shaped::default() })
 }
 
 /// The text and shape elements of `lt`, scaled by `scale`, in pattern order.
@@ -231,6 +227,31 @@ mod tests {
     use super::*;
     use cadcraft_doc::DashElement;
 
+    #[test]
+    fn soft_insulation_140_has_staggered_caps_and_backward_flanks() {
+        for repeat in [49., 210.] {
+            let shape = insulation_shape(140., repeat).unwrap();
+            let line = &shape.strokes[0];
+            let tops: Vec<_> = line.iter().filter(|p| (p.y - 70.).abs() < 1e-9).collect();
+            let bottoms: Vec<_> = line.iter().filter(|p| (p.y + 70.).abs() < 1e-9).collect();
+            let pitch = repeat / tops.len() as f64;
+            assert!((pitch / 140. - 0.35).abs() < 0.03);
+            assert_eq!(tops.len(), bottoms.len());
+            assert!((bottoms[0].x - tops[0].x - pitch / 2.).abs() < 1e-9);
+            assert!(line.windows(2).any(|v| v[1].x < v[0].x && v[1].y < v[0].y));
+            assert!((line.last().unwrap().x - line[0].x - repeat).abs() < 1e-9);
+            let mut joined = line.clone();
+            for offset in [repeat, 2. * repeat] {
+                joined.extend(line.iter().skip(1).map(|p| *p + Vec2::new(offset, 0.)));
+            }
+            let edges: Vec<_> = joined.windows(2).map(|v| cadcraft_geom::Line { a: v[0], b: v[1] }).collect();
+            for (i, edge) in edges.iter().enumerate() {
+                for other in edges.iter().skip(i + 2) {
+                    assert!(cadcraft_geom::line_line(edge, other).is_none(), "insulation flanks intersect");
+                }
+            }
+        }
+    }
     #[test]
     fn metric_insulation_draws_at_its_named_thickness_without_a_shape_file() {
         let d = Drawing::new_metric();

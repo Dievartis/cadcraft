@@ -277,6 +277,17 @@ fn run_stylesmanager(s: &mut Session, p: &Value) -> Result<Value> {
                 changed = Some(sname.to_string());
                 let idx = match t.styles.iter().position(|x| x.name.eq_ignore_ascii_case(sname)) {
                     Some(i) => i,
+                    None if t.is_color_dependent() => {
+                        let rgb = sname
+                            .strip_prefix('#')
+                            .and_then(cadcraft_color::Rgb::parse_hex)
+                            .ok_or_else(|| bad(cmd, format!("unknown colour-dependent style {sname}")))?;
+                        if t.styles.len() >= cadcraft_doc::CTB_STYLES + cadcraft_doc::MAX_NAMED_STYLES {
+                            return Err(bad(cmd, "the table has too many RGB styles"));
+                        }
+                        t.styles.push(t.rgb_style(rgb));
+                        t.styles.len() - 1
+                    }
                     None if t.kind == PlotStyleKind::Named => {
                         if t.styles.len() >= cadcraft_doc::MAX_NAMED_STYLES {
                             return Err(bad(cmd, "the table has too many styles"));

@@ -13,7 +13,7 @@ pub const INSULATION_SHAPE_FILE: &str = "cadcraft-insulation.shx";
 
 fn insulation(thickness_mm: u16) -> Linetype {
     let thickness = f64::from(thickness_mm) / 25.4;
-    let period = thickness * 1.5;
+    let period = thickness * 0.35;
     Linetype {
         name: format!("SOFT_INSULATION_{thickness_mm}"),
         description: format!("Soft insulation, {thickness_mm} mm at scale 1 in a millimetre drawing"),

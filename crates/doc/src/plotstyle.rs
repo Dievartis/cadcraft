@@ -294,6 +294,14 @@ impl PlotStyleTable {
         self.styles.get(usize::from(aci) - 1)
     }
 
+    /// Exact RGB override, or the style this colour currently inherits from its nearest index.
+    pub fn rgb_style(&self, rgb: Rgb) -> PlotStyle {
+        let name = rgb.hex().to_ascii_uppercase();
+        let mut style = self.by_name(&name).or_else(|| self.by_color(cadcraft_color::nearest_aci(rgb))).cloned().unwrap_or_default();
+        style.name = name;
+        style
+    }
+
     /// The style called `name` (case-insensitive).
     pub fn by_name(&self, name: &str) -> Option<&PlotStyle> {
         self.styles.iter().find(|s| s.name.eq_ignore_ascii_case(name))
@@ -301,7 +309,7 @@ impl PlotStyleTable {
 
     /// The table with hostile or inconsistent values fixed: screening at most 100 %,
     /// lineweights at most 2.11 mm, names at most 255 characters; a colour-dependent table has
-    /// exactly 255 styles named `Color_001`..`Color_255`; a named table has unique, non-empty
+    /// 255 indexed styles followed by optional exact RGB overrides. A named table has unique, non-empty
     /// style names (at most [`MAX_NAMED_STYLES`]) starting with `Normal`.
     pub fn sanitized(mut self) -> PlotStyleTable {
         let cut = |s: &str| s.chars().take(255).collect::<String>();
@@ -316,13 +324,21 @@ impl PlotStyleTable {
         }
         match self.kind {
             PlotStyleKind::ColorDependent => {
-                self.styles.truncate(CTB_STYLES);
+                let mut rgb = self.styles.split_off(self.styles.len().min(CTB_STYLES));
+                let mut seen = std::collections::HashSet::new();
+                rgb.retain_mut(|s| {
+                    let Some(c) = s.name.strip_prefix('#').and_then(Rgb::parse_hex) else { return false };
+                    s.name = c.hex().to_ascii_uppercase();
+                    seen.insert(c)
+                });
+                rgb.truncate(MAX_NAMED_STYLES);
                 while self.styles.len() < CTB_STYLES {
                     self.styles.push(PlotStyle::object(""));
                 }
                 for (i, s) in self.styles.iter_mut().enumerate() {
                     s.name = format!("Color_{:03}", i + 1);
                 }
+                self.styles.extend(rgb);
             }
             PlotStyleKind::Named => {
                 let mut seen = std::collections::HashSet::new();

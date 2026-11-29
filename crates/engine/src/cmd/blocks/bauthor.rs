@@ -24,7 +24,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("bparameter", "Parameter", run_bparameter)
             .alias(&["-bparameter"])
             .params(
-                "{type: \"linear\"|\"point\"|\"visibility\"|\"lookup\", linear: start: [x,y], end: [x,y], labelAt?: [x,y] (where the label goes; default on the line); point: at: [x,y], labelAt?: [x,y]; visibility: at: [x,y] (one state, VisibilityState0, showing every object; one per block); lookup: at: [x,y], name?: its name in the editor (default Lookup), description?: text, palette?: bool (shown in Properties; default true); label?: property name (default Distance1/Position1/Visibility1/Lookup1…), grips?: 0|1|2 (linear, default 2) or 0|1 (point, visibility, lookup, default 1)} → {node, element, label} (editor coordinates)",
+                "{type: \"linear\"|\"point\"|\"visibility\"|\"lookup\", repeat: angle (degrees), spacing, count (including source), handles?; linear: start: [x,y], end: [x,y], labelAt?: [x,y] (where the label goes; default on the line); point: at: [x,y], labelAt?: [x,y]; visibility: at: [x,y] (one state, VisibilityState0, showing every object; one per block); lookup: at: [x,y], name?: its name in the editor (default Lookup), description?: text, palette?: bool (shown in Properties; default true); label?: property name (default Distance1/Position1/Visibility1/Lookup1…), grips?: 0|1|2 (linear, default 2) or 0|1 (point, visibility, lookup, default 1)} → {node, element, label} (editor coordinates)",
             )
             .enabled(authoring)
             .interactive(|_| Ok(Box::new(BparameterM::default()))),
@@ -78,6 +78,21 @@ fn offset_of(a: Vec2, b: Vec2, at: Vec2) -> f64 {
 
 fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     let (block, base) = editing(s)?;
+    if str_param(p, "type") == Some("repeat") {
+        let count =
+            p.get("count").and_then(Value::as_u64).filter(|n| *n > 0).ok_or_else(|| bad("bparameter", "positive occurrence count required"))?;
+        let spacing = p
+            .get("spacing")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n > 0.)
+            .ok_or_else(|| bad("bparameter", "positive spacing required"))?;
+        let angle = p.get("angle").and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or_else(|| bad("bparameter", "direction angle required"))?;
+        let handles = crate::cmd::targets(s, p)?.into_iter().map(|h| h.hex()).collect::<Vec<_>>();
+        return crate::cmd::array::run_arrayrect(
+            s,
+            &json!({"handles": handles, "cols":count,"rows":1,"colSpacing":spacing,"axisAngle":angle,"associative":true}),
+        );
+    }
     let label = str_param(p, "label").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let spec = match str_param(p, "type").map(str::to_ascii_lowercase).as_deref() {
         Some("linear") => {
