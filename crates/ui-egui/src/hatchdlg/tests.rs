@@ -11,15 +11,17 @@ fn captured_tile_keeps_l_segments_and_excludes_outside_line() {
     use cadcraft_doc::{Common, Line};
     use cadcraft_engine::geom::Vec3;
     let mut app = CadApp::new(Session::new(), Services::default());
-    for (a, b) in [([2., 2.], [2., 6.]), ([2., 2.], [5., 2.]), ([20., 20.], [27., 20.])] {
-        app.session.doc_mut().unwrap().add(&Space::Model, Common::default(), EntityKind::Line(Line {
-            a: Vec3::new(a[0], a[1], 0.), b: Vec3::new(b[0], b[1], 0.),
-        })).unwrap();
+    for (a, b) in [([32., 42.], [32., 46.]), ([35., 42.], [32., 42.]), ([50., 60.], [57., 60.])] {
+        app.session
+            .doc_mut()
+            .unwrap()
+            .add(&Space::Model, Common::default(), EntityKind::Line(Line { a: Vec3::new(a[0], a[1], 0.), b: Vec3::new(b[0], b[1], 0.) }))
+            .unwrap();
     }
     open_create(&mut app, false);
     app.hatch_dlg.as_mut().unwrap().capture_tile = true;
     start_pick(&mut app, PickMode::TileRect);
-    for point in [Vec2::new(0., 0.), Vec2::new(10., 10.)] {
+    for point in [Vec2::new(40., 50.), Vec2::new(30., 40.)] {
         app.session.input(cadcraft_engine::Input::Point(point)).unwrap();
     }
     resume(&mut app);
@@ -27,6 +29,34 @@ fn captured_tile_keeps_l_segments_and_excludes_outside_line() {
     assert!(text.contains(",3,-7"), "horizontal L segment must repeat every 10 units: {text}");
     assert!(text.contains(",4,-6"), "vertical L segment must repeat every 10 units: {text}");
     assert!(!text.contains(",7,-3"), "outside segment must be excluded");
+    let rect = app.session.execute("rectang", &json!({"p1":[0,0],"p2":[30,20]})).unwrap();
+    app.hatch_dlg.as_mut().unwrap().handles.push(Handle::parse_hex(rect["handle"].as_str().unwrap()).unwrap());
+    assert!(ok(&mut app));
+    let d = app.session.doc().unwrap();
+    let reopened = cadcraft_io::read_dxf(cadcraft_io::write_dxf(d).as_bytes()).unwrap();
+    for drawing in [d, &reopened] {
+        let handle = drawing.model.iter().find(|e| matches!(e.kind, EntityKind::Hatch(_))).unwrap().handle;
+        let list = cadcraft_render::build(drawing, &Space::Model, &Default::default());
+        let segments: Vec<_> = list
+            .prims
+            .iter()
+            .filter(|p| p.handle == handle && p.kind == cadcraft_render::Kind::Polyline)
+            .map(|p| &list.verts[p.start as usize..(p.start + p.len) as usize])
+            .collect();
+        assert_eq!(segments.len(), 12, "two segments in each of six tiles: {segments:?}");
+        for x in [2., 12., 22.] {
+            for y in [2., 12.] {
+                let corner = Vec2::new(x, y);
+                for tip in [corner + Vec2::new(3., 0.), corner + Vec2::new(0., 4.)] {
+                    assert!(
+                        segments.iter().any(|s| s.len() == 2
+                            && ((s[0].dist(corner) < 1e-7 && s[1].dist(tip) < 1e-7) || (s[1].dist(corner) < 1e-7 && s[0].dist(tip) < 1e-7))),
+                        "missing {corner:?} to {tip:?}: {segments:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -63,7 +93,7 @@ fn a_custom_hatch_created_in_the_dialog_stores_its_line_families() {
     state.handles.push(boundary);
     state.custom = Some(CustomPattern {
         name: "DIEVART_TEST_HATCH".into(),
-        families: vec![PatternFamily::default(), PatternFamily { angle: 90.0, spacing: 3.0, dashes: "2 -1".into() }],
+        families: vec![PatternFamily::default(), PatternFamily { angle: 90.0, spacing: 3.0, dashes: "2 -1".into(), ..Default::default() }],
     });
     assert!(ok(&mut app));
     let drawing = app.session.doc().unwrap();

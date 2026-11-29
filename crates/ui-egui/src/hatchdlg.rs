@@ -81,6 +81,8 @@ struct CustomPattern {
 
 #[derive(Clone, Debug, PartialEq)]
 struct PatternFamily {
+    origin: (f64, f64),
+    shift: f64,
     angle: f64,
     spacing: f64,
     dashes: String,
@@ -88,7 +90,7 @@ struct PatternFamily {
 
 impl Default for PatternFamily {
     fn default() -> Self {
-        Self { angle: 45.0, spacing: 5.0, dashes: String::new() }
+        Self { origin: (0., 0.), shift: 0., angle: 45.0, spacing: 5.0, dashes: String::new() }
     }
 }
 
@@ -109,7 +111,7 @@ impl CustomPattern {
             if !family.angle.is_finite() || !family.spacing.is_finite() || family.spacing <= 0.0 {
                 return None;
             }
-            text.push_str(&format!("{},0,0,0,{}", family.angle, family.spacing));
+            text.push_str(&format!("{},{},{},{},{}", family.angle, family.origin.0, family.origin.1, family.shift, family.spacing));
             if !family.dashes.trim().is_empty() {
                 let dashes: Vec<_> =
                     family.dashes.split_whitespace().map(|value| value.parse::<f64>().ok().filter(|v| v.is_finite())).collect::<Option<_>>()?;
@@ -402,6 +404,66 @@ pub fn start_pick(app: &mut CadApp, mode: PickMode) {
     }
 }
 
+fn capture_lines(d: &Drawing, space: &Space, a: cadcraft_geom::Vec2, b: cadcraft_geom::Vec2) -> Result<CustomPattern, &'static str> {
+    use cadcraft_geom::Vec2;
+    let low = Vec2::new(a.x.min(b.x), a.y.min(b.y));
+    let w = (a.x - b.x).abs();
+    let h = (a.y - b.y).abs();
+    if w < 1e-9 || h < 1e-9 {
+        return Err(crate::tl!("Pick two opposite corners for the tile"));
+    }
+    let inside = |v: Vec2| (0.0..=w).contains(&v.x) && (0.0..=h).contains(&v.y);
+    let mut families = Vec::new();
+    for entity in d.space(space).into_iter().flat_map(|store| store.iter()) {
+        let EntityKind::Line(line) = &entity.kind else { continue };
+        let mut start = line.a.xy() - low;
+        let mut end = line.b.xy() - low;
+        if !inside(start) || !inside(end) || start == end {
+            continue;
+        }
+        if (start.x, start.y) > (end.x, end.y) {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let v = end - start;
+        let len = v.len();
+        // The first lattice translation along the stroke defines its dash period.
+        let (m, n) = if v.x == 0. {
+            (0, 1)
+        } else {
+            let slope = (v.y / h) / (v.x / w);
+            (1..=128_i32)
+                .find_map(|m| {
+                    let n = slope * f64::from(m);
+                    (n.abs() <= 128. && (n - n.round()).abs() < 1e-10).then_some((m, n.round() as i32))
+                })
+                .ok_or(crate::tl!("This line angle cannot repeat exactly as a PAT tile."))?
+        };
+        let period = (w * f64::from(m)).hypot(h * f64::from(n));
+        // The adjacent lattice row has determinant +1 with (m,n).
+        let (i, j) = if m == 0 {
+            (-1, 0)
+        } else {
+            (0..m)
+                .find_map(|i| {
+                    let k = 1 + n * i;
+                    (k % m == 0).then_some((i, k / m))
+                })
+                .ok_or(crate::tl!("Invalid tile direction"))?
+        };
+        families.push(PatternFamily {
+            origin: (start.x, start.y),
+            shift: (f64::from(i) * w * v.x + f64::from(j) * h * v.y) / len,
+            angle: v.y.atan2(v.x).to_degrees(),
+            spacing: w * h / period,
+            dashes: if len >= period { String::new() } else { format!("{len} {}", len - period) },
+        });
+    }
+    if families.is_empty() {
+        return Err(crate::tl!("No complete line segments in the selected tile."));
+    }
+    Ok(CustomPattern { name: "CAPTURED_TILE".into(), families })
+}
+
 /// Every frame: once a HATCHPICK the dialog started has ended, take its picks and bring the
 /// dialog back (unchanged when the pick was cancelled). A different drawing by then drops the
 /// dialog and its picks; a Hatch pick that found none closes it.
@@ -424,22 +486,14 @@ pub fn resume(app: &mut CadApp) {
         st = next;
     } else if let Some(p) = picks {
         if st.capture_tile && mode == PickMode::TileRect {
-            if p.points.len() >= 2 {
-                let dx = (p.points[1].x - p.points[0].x).abs().max(1e-6);
-                let dy = (p.points[1].y - p.points[0].y).abs().max(1e-6);
-                st.custom = Some(CustomPattern {
-                    name: "CAPTURED_TILE".into(),
-                    families: vec![
-                        PatternFamily { angle: 0.0, spacing: dy, dashes: format!("{dx}") },
-                        PatternFamily { angle: 90.0, spacing: dx, dashes: format!("{dy}") },
-                    ],
-                });
-                st.capture_tile = false;
-                st.points.clear();
-                st.handles.clear();
-            } else {
-                st.error = Some(crate::tl!("Pick two opposite corners for the tile").into());
-                st.capture_tile = false;
+            st.capture_tile = false;
+            if let [a, b] = p.points.as_slice()
+                && let Ok(d) = app.session.doc()
+            {
+                match capture_lines(d, &st.space, *a, *b) {
+                    Ok(pattern) => st.custom = Some(pattern),
+                    Err(message) => st.error = Some(message.into()),
+                }
             }
         } else {
             merge_picks(&mut st, p);
