@@ -1,0 +1,88 @@
+name: Publish Dievartis Preview 0.9 Win64
+on:
+  push:
+    branches: [release-assets/preview-0.9]
+    paths: [.github/workflows/dievart-preview-09.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dievart-preview-09-publication
+  cancel-in-progress: false
+env:
+  SOURCE: e08a8ac58f57c689f57ac68b0252276972df6d85
+  TAG: dievart-preview-0.9
+jobs:
+  windows:
+    if: github.repository == 'Dievartis/cadcraft' && github.ref == 'refs/heads/release-assets/preview-0.9'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: e08a8ac58f57c689f57ac68b0252276972df6d85
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+          persist-credentials: false
+      - name: Build and verify Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CRAFT_FONTS_DIR = (Resolve-Path craft-fonts).Path
+          $env:CADCRAFT_COMMIT = $env:SOURCE.Substring(0, 10)
+          $env:CADCRAFT_BUILD_SHA = $env:SOURCE
+          $env:CADCRAFT_REQUIRE_WINRES = '1'
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p cadcraft -p cadcraft-cli
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bin = 'target/x86_64-pc-windows-msvc/release'
+          & "$bin/cadcraft-cli.exe" --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          mkdir portable
+          foreach ($exe in 'cadcraft.exe','cadcraft-cli.exe') {
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path "$bin/$exe"))
+            $pe = [BitConverter]::ToInt32($bytes, 60)
+            if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664) { throw "Invalid x64 PE: $exe" }
+            Copy-Item "$bin/$exe" portable
+          }
+          Copy-Item LICENSE-MIT,LICENSE-APACHE,NOTICE,ATTRIBUTION.md,docs/dievart-preview-0.9.md portable
+          Copy-Item licenses portable -Recurse
+          foreach ($lic in Get-ChildItem craft-fonts/fonts/*/OFL.txt) { Copy-Item $lic.FullName "portable/OFL-$($lic.Directory.Name).txt" }
+          Set-Content portable/portable.txt 'CADCraft portable mode'
+          $zip = 'cadcraft-0.9-windows-x64.zip'
+          Compress-Archive -Path portable/* -DestinationPath $zip
+          Expand-Archive $zip verify
+          foreach ($exe in 'cadcraft.exe','cadcraft-cli.exe') {
+            if ((Get-FileHash "verify/$exe").Hash -ne (Get-FileHash "$bin/$exe").Hash) { throw "Archive verification failed for $exe" }
+          }
+          "$((Get-FileHash $zip).Hash.ToLowerInvariant())  $zip" | Set-Content -Encoding ascii SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-win64
+          path: |
+            cadcraft-0.9-windows-x64.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: e08a8ac58f57c689f57ac68b0252276972df6d85
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-win64
+      - name: Publish verified ZIP with release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$TAG" cadcraft-0.9-windows-x64.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --title "CADCraft – Dievartis Preview 0.9" --notes-file docs/dievart-preview-0.9.md --prerelease --latest=false
