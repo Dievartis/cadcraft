@@ -404,59 +404,115 @@ pub fn start_pick(app: &mut CadApp, mode: PickMode) {
     }
 }
 
+/// A PAT family repeats along an integer combination of the two tile edges.
+/// The perpendicular neighbour is a second combination with determinant one.
+fn captured_family(start: cadcraft_geom::Vec2, end: cadcraft_geom::Vec2, u: cadcraft_geom::Vec2, v: cadcraft_geom::Vec2, m: i32, n: i32) -> PatternFamily {
+    let along = u * f64::from(m) + v * f64::from(n);
+    let period = along.len();
+    let dir = along / period;
+    // Extended Euclid: a*m + b*n = 1, so the neighbour is -b*u + a*v.
+    let (mut r, mut t) = (m, n);
+    let (mut a, mut b, mut c, mut d) = (1, 0, 0, 1);
+    while t != 0 {
+        let k = r / t;
+        (r, t) = (t, r % t);
+        (a, c) = (c, a - k * c);
+        (b, d) = (d, b - k * d);
+    }
+    let neighbour = (v * f64::from(a) - u * f64::from(b)) / f64::from(r);
+    let len = start.dist(end);
+    PatternFamily {
+        origin: (start.x, start.y),
+        angle: dir.y.atan2(dir.x).to_degrees(),
+        shift: neighbour.dot(dir),
+        spacing: u.cross(v) / period,
+        dashes: if len >= period { String::new() } else { format!("{len} {}", len - period) },
+    }
+}
+
 fn capture_lines(d: &Drawing, space: &Space, a: cadcraft_geom::Vec2, b: cadcraft_geom::Vec2) -> Result<CustomPattern, &'static str> {
     use cadcraft_geom::Vec2;
     let low = Vec2::new(a.x.min(b.x), a.y.min(b.y));
     let w = (a.x - b.x).abs();
     let h = (a.y - b.y).abs();
-    if w < 1e-9 || h < 1e-9 {
+    if !w.is_finite() || !h.is_finite() || w < 1e-9 || h < 1e-9 {
         return Err(crate::tl!("Pick two opposite corners for the tile"));
     }
-    let inside = |v: Vec2| (0.0..=w).contains(&v.x) && (0.0..=h).contains(&v.y);
+    let entities = || d.space(space).into_iter().flat_map(|store| store.iter());
+    let (mut origin, mut u, mut v) = (low, Vec2::new(w, 0.), Vec2::new(0., h));
+    let mut guides = Vec::new();
+    for entity in entities() {
+        let EntityKind::LwPolyline(p) = &entity.kind else { continue };
+        if !p.closed || p.vertices.len() != 4 || p.vertices.iter().any(|q| q.bulge != 0.) { continue; }
+        let mut corners = [None; 4];
+        for vertex in &p.vertices {
+            let q = vertex.p;
+            let right = q.x > low.x + w / 2.;
+            let top = q.y > low.y + h / 2.;
+            let target = low + Vec2::new(if right { w } else { 0. }, if top { h } else { 0. });
+            if (q.x - target.x).abs() <= w * 0.002 && (q.y - target.y).abs() <= h * 0.002 {
+                corners[usize::from(right) + 2 * usize::from(top)] = Some(q);
+            }
+        }
+        if let [Some(bl), Some(br), Some(tl), Some(tr)] = corners
+            && (bl + (br - bl) + (tl - bl)).dist(tr) < w.min(h) * 1e-8
+        {
+            (origin, u, v) = (bl, br - bl, tl - bl);
+            guides.push(entity.handle);
+        }
+    }
+    let area = u.cross(v);
+    let coords = |p: Vec2| Vec2::new(p.cross(v) / area, u.cross(p) / area);
+    let world = |p: Vec2| u * p.x + v * p.y;
     let mut families = Vec::new();
-    for entity in d.space(space).into_iter().flat_map(|store| store.iter()) {
-        let EntityKind::Line(line) = &entity.kind else { continue };
-        let mut start = line.a.xy() - low;
-        let mut end = line.b.xy() - low;
-        if !inside(start) || !inside(end) || start == end {
-            continue;
-        }
-        if (start.x, start.y) > (end.x, end.y) {
+    let mut add = |a: Vec2, b: Vec2, grid: bool| {
+        let (mut start, mut end) = (a - origin, b - origin);
+        let (s, e) = (coords(start), coords(end));
+        let inside = |q: Vec2| (-1e-8..=1.00000001).contains(&q.x) && (-1e-8..=1.00000001).contains(&q.y);
+        if !inside(s) || !inside(e) || start == end { return; }
+        let delta = e - s;
+        // Simple LINE geometry retains its original coordinates and short dash period.
+        let simple = if delta.x.abs() < 1e-14 {
+            Some((0, delta.y.signum() as i32))
+        } else {
+            (1..=128).find_map(|m| {
+                let m = m * delta.x.signum() as i32;
+                let n = f64::from(m) * delta.y / delta.x;
+                (n.abs() <= 128. && (n - n.round()).abs() < 1e-10).then_some((m, n.round() as i32))
+            })
+        };
+        let (mut m, mut n) = if let Some(dir) = simple.filter(|_| !grid) {
+            dir
+        } else {
+            // Shared vertices round identically, including on neighbouring tiles.
+            let snap = |p: Vec2| Vec2::new((p.x * 2048.).round(), (p.y * 2048.).round());
+            let (s, e) = (snap(s), snap(e));
+            if s == e { return; }
+            start = world(s / 2048.);
+            end = world(e / 2048.);
+            ((e.x - s.x) as i32, (e.y - s.y) as i32)
+        };
+        if m < 0 || (m == 0 && n < 0) {
             std::mem::swap(&mut start, &mut end);
+            (m, n) = (-m, -n);
         }
-        let v = end - start;
-        let len = v.len();
-        // The first lattice translation along the stroke defines its dash period.
-        let (m, n) = if v.x == 0. {
-            (0, 1)
-        } else {
-            let slope = (v.y / h) / (v.x / w);
-            (1..=128_i32)
-                .find_map(|m| {
-                    let n = slope * f64::from(m);
-                    (n.abs() <= 128. && (n - n.round()).abs() < 1e-10).then_some((m, n.round() as i32))
-                })
-                .ok_or(crate::tl!("This line angle cannot repeat exactly as a PAT tile."))?
-        };
-        let period = (w * f64::from(m)).hypot(h * f64::from(n));
-        // The adjacent lattice row has determinant +1 with (m,n).
-        let (i, j) = if m == 0 {
-            (-1, 0)
-        } else {
-            (0..m)
-                .find_map(|i| {
-                    let k = 1 + n * i;
-                    (k % m == 0).then_some((i, k / m))
-                })
-                .ok_or(crate::tl!("Invalid tile direction"))?
-        };
-        families.push(PatternFamily {
-            origin: (start.x, start.y),
-            shift: (f64::from(i) * w * v.x + f64::from(j) * h * v.y) / len,
-            angle: v.y.atan2(v.x).to_degrees(),
-            spacing: w * h / period,
-            dashes: if len >= period { String::new() } else { format!("{len} {}", len - period) },
-        });
+        let (mut gcd, mut k) = (m.abs(), n.abs());
+        while k != 0 { (gcd, k) = (k, gcd % k); }
+        if gcd != 0 { families.push(captured_family(start, end, u, v, m / gcd, n / gcd)); }
+    };
+    for entity in entities() {
+        match &entity.kind {
+            EntityKind::Line(l) => add(l.a.xy(), l.b.xy(), false),
+            EntityKind::LwPolyline(p) if !guides.contains(&entity.handle) => {
+                for (i, vertex) in p.vertices.iter().enumerate() {
+                    let next = p.vertices.get(i + 1).or_else(|| if p.closed { p.vertices.first() } else { None });
+                    if let Some(next) = next && vertex.bulge == 0. {
+                        add(vertex.p, next.p, true);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     if families.is_empty() {
         return Err(crate::tl!("No complete line segments in the selected tile."));

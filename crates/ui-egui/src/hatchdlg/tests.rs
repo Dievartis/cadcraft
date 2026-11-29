@@ -543,3 +543,40 @@ fn edit_mode_leaves_out_a_selected_hatch_the_viewport_does_not_draw() {
     assert_eq!(app.hatch_dlg.as_ref().map(|d| d.edit.clone()), Some(Vec::new()), "a hatch the viewport does not draw must not be edited");
     assert!(app.session.running.is_some(), "HATCHPICK must be asking for a hatch");
 }
+
+#[test]
+fn stone_tile_excludes_skewed_frame_and_repeats_open_and_closed_polylines() {
+    use cadcraft_doc::{Common, LwPolyline};
+    use cadcraft_geom::PolyVertex;
+    let mut app = CadApp::new(Session::new(), Services::default());
+    let u = Vec2::new(700.0003118904951, 0.35320829630109074);
+    let v = Vec2::new(0., 700.);
+    let stone = [Vec2::new(153.193717, 163.574842), Vec2::new(140.903941, 158.172136), Vec2::new(139.753981, 147.704407)];
+    let joint = [Vec2::new(0., 611.220046), Vec2::new(19.496207, 626.339546), Vec2::new(64.835545, 614.190907)];
+    for (points, closed) in [(&[Vec2::ZERO, u, u + v, v][..], true), (&stone[..], true), (&joint[..], false)] {
+        let poly = LwPolyline {
+            vertices: points.iter().copied().map(PolyVertex::new).collect(), closed, const_width: 0., elevation: 0., plinegen: false,
+        };
+        app.session.doc_mut().unwrap().add(&Space::Model, Common::default(), EntityKind::LwPolyline(poly)).unwrap();
+    }
+    let custom = capture_lines(app.session.doc().unwrap(), &Space::Model, u + v, Vec2::ZERO).unwrap();
+    assert_eq!(custom.families.len(), 5);
+    open_create(&mut app, false);
+    let rect = app.session.execute("rectang", &json!({"p1":[0,0],"p2":[1400,700]})).unwrap();
+    let state = app.hatch_dlg.as_mut().unwrap();
+    state.custom = Some(custom);
+    state.handles.push(Handle::parse_hex(rect["handle"].as_str().unwrap()).unwrap());
+    assert!(ok(&mut app));
+    let drawing = cadcraft_io::read_dxf(cadcraft_io::write_dxf(app.session.doc().unwrap()).as_bytes()).unwrap();
+    let handle = drawing.model.iter().find(|e| matches!(e.kind, EntityKind::Hatch(_))).unwrap().handle;
+    let list = cadcraft_render::build(&drawing, &Space::Model, &Default::default());
+    let runs: Vec<_> = list.prims.iter().filter(|p| p.handle == handle && p.kind == cadcraft_render::Kind::Polyline)
+        .map(|p| &list.verts[p.start as usize..(p.start + p.len) as usize]).collect();
+    for offset in [Vec2::ZERO, u] {
+        for (a, b) in [(stone[0],stone[1]),(stone[1],stone[2]),(stone[2],stone[0]),(joint[0],joint[1]),(joint[1],joint[2])] {
+            let (a, b) = (a + offset, b + offset);
+            assert!(runs.iter().any(|s| s.len() == 2 && ((s[0].dist(a) < 0.25 && s[1].dist(b) < 0.25)
+                || (s[1].dist(a) < 0.25 && s[0].dist(b) < 0.25))), "missing {a:?} to {b:?}");
+        }
+    }
+}
