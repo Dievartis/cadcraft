@@ -11,9 +11,12 @@ pub mod files;
 /// Identifier of CADCraft's built-in insulation shape, rendered without a shape font.
 pub const INSULATION_SHAPE_FILE: &str = "cadcraft-insulation.shx";
 
+/// Horizontal distance between consecutive crowns relative to the total height.
+pub const INSULATION_PITCH_RATIO: f64 = 494. / 1400.;
+
 fn insulation(thickness_mm: u16) -> Linetype {
     let thickness = f64::from(thickness_mm) / 25.4;
-    let period = thickness * 0.35;
+    let period = thickness * INSULATION_PITCH_RATIO;
     Linetype {
         name: format!("SOFT_INSULATION_{thickness_mm}"),
         description: format!("Soft insulation, {thickness_mm} mm at scale 1 in a millimetre drawing"),

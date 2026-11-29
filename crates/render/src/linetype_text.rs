@@ -118,21 +118,27 @@ fn insulation_shape(thickness: f64, repeat: f64) -> Option<Shaped> {
     }
     // Older drawings store a wider dash period. Fit whole loops into that period
     // so adjoining shape placements meet without changing the saved linetype.
-    let count = (repeat / (0.35 * thickness)).round().clamp(1., 32.) as usize;
+    let count = (repeat / (cadcraft_doc::library::INSULATION_PITCH_RATIO * thickness)).round().clamp(1., 32.) as usize;
     let pitch = repeat / count as f64;
-    let radius = (0.49 * pitch).min(0.24 * thickness);
+    let tilt = 15_f64.to_radians();
+    // The centre-to-centre displacement projected on the flank normal is two radii.
+    // Saved dash periods can be arbitrary. Fit the measured profile horizontally
+    // when the period differs, keeping the caps disjoint even for narrow dashes.
+    let profile_pitch = thickness * cadcraft_doc::library::INSULATION_PITCH_RATIO;
+    let horizontal_scale = pitch / profile_pitch;
+    let radius = (0.5 * profile_pitch * tilt.cos() + thickness * tilt.sin()) / (2. * (1. + tilt.sin()));
     let center_y = thickness * 0.5 - radius;
     let mut stroke = Vec::new();
     for i in 0..count {
-        let x = (i as f64 + 0.5) * pitch;
-        for (cx, cy, sign) in [(x, center_y, 1.), (x + 0.5 * pitch, -center_y, -1.)] {
-            for step in 0..=16 {
-                let angle = std::f64::consts::PI * step as f64 / 16.;
-                stroke.push(Vec2::new(cx - radius * angle.cos(), cy + sign * radius * angle.sin()));
+        let x = (i as f64 + 0.5) * profile_pitch;
+        for (cx, cy, sign) in [(x, center_y, 1.), (x + 0.5 * profile_pitch, -center_y, -1.)] {
+            for step in 0..=28 {
+                let angle = (7.5 * step as f64).to_radians() - tilt;
+                stroke.push(Vec2::new((cx - radius * angle.cos()) * horizontal_scale, cy + sign * radius * angle.sin()));
             }
         }
     }
-    stroke.push(Vec2::new(repeat + 0.5 * pitch - radius, center_y));
+    stroke.push(stroke[0] + Vec2::new(repeat, 0.));
     Some(Shaped { strokes: vec![stroke], width: repeat, ..Shaped::default() })
 }
 
@@ -229,7 +235,11 @@ mod tests {
 
     #[test]
     fn soft_insulation_140_has_staggered_caps_and_backward_flanks() {
-        for repeat in [49., 210.] {
+        let drawing = Drawing::new_metric();
+        let standard = cadcraft_doc::library::standard_linetypes_for(&drawing).into_iter().find(|lt| lt.name == "SOFT_INSULATION_140").unwrap();
+        let measured = standard.pattern_length();
+        assert!((measured - 49.4).abs() < 1e-9);
+        for repeat in [measured, 49., 210.] {
             let shape = insulation_shape(140., repeat).unwrap();
             let line = &shape.strokes[0];
             let tops: Vec<_> = line.iter().filter(|p| (p.y - 70.).abs() < 1e-9).collect();
@@ -240,6 +250,17 @@ mod tests {
             assert!((bottoms[0].x - tops[0].x - pitch / 2.).abs() < 1e-9);
             assert!(line.windows(2).any(|v| v[1].x < v[0].x && v[1].y < v[0].y));
             assert!((line.last().unwrap().x - line[0].x - repeat).abs() < 1e-9);
+            if repeat == measured {
+                let near = |a: f64, b: f64| assert!((a - b).abs() < 0.06, "{a} != {b}");
+                near(tops[0].y - bottoms[0].y, 140.);
+                near((line[28].x - line[0].x).abs(), 46.1);
+                near((line[29] - line[28]).len(), 82.7);
+                let radius = tops[0].y - line[2].y;
+                near(radius, 23.9);
+                near(pitch - 2. * radius, 1.7);
+                let flank = line[29] - line[28];
+                near(2. * flank.x.abs().atan2(flank.y.abs()).to_degrees(), 30.);
+            }
             let mut joined = line.clone();
             for offset in [repeat, 2. * repeat] {
                 joined.extend(line.iter().skip(1).map(|p| *p + Vec2::new(offset, 0.)));
