@@ -236,8 +236,8 @@ mod tests {
     #[test]
     fn soft_insulation_140_has_staggered_caps_and_backward_flanks() {
         let drawing = Drawing::new_metric();
-        let standard = cadcraft_doc::library::standard_linetypes_for(&drawing).into_iter().find(|lt| lt.name == "SOFT_INSULATION_140").unwrap();
-        let measured = standard.pattern_length();
+        let standard = cadcraft_doc::library::standard_linetypes_for(&drawing).into_iter().find(|lt| lt.name == "SOFT_INSULATION_100").unwrap();
+        let measured = standard.pattern_length() * 1.4;
         assert!((measured - 49.4).abs() < 1e-9);
         for repeat in [measured, 49., 210.] {
             let shape = insulation_shape(140., repeat).unwrap();
@@ -276,11 +276,20 @@ mod tests {
     #[test]
     fn metric_insulation_draws_at_its_named_thickness_without_a_shape_file() {
         let d = Drawing::new_metric();
-        let lt = cadcraft_doc::library::standard_linetypes_for(&d).into_iter().find(|lt| lt.name == "SOFT_INSULATION_100").unwrap();
-        let strokes = texts(&d, &[Vec2::ZERO, Vec2::new(600.0, 0.0)], &lt, 1.0, 0.0);
-        assert!(strokes.len() > 1);
-        let (low, high) = strokes[0].strokes.iter().flatten().fold((0.0_f64, 0.0_f64), |(lo, hi), point| (lo.min(point.y), hi.max(point.y)));
-        assert!((high - low - 100.0).abs() < 1e-8);
+        let types = cadcraft_doc::library::standard_linetypes_for(&d);
+        let mut insulation = types.iter().filter(|lt| lt.name.starts_with("SOFT_INSULATION_"));
+        let lt = insulation.next().unwrap();
+        assert_eq!(lt.name, "SOFT_INSULATION_100");
+        assert!(insulation.next().is_none());
+        for (scale, height) in [(1., 100.), (1.4, 140.)] {
+            let strokes = texts(&d, &[Vec2::ZERO, Vec2::new(600.0, 0.0)], lt, scale, 0.0);
+            assert!(strokes.len() > 1);
+            let first = &strokes[0].strokes[0];
+            let (low, high) = first.iter().fold((0.0_f64, 0.0_f64), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+            assert!((high - low - height).abs() < 1e-8);
+            let pitch = strokes[1].strokes[0][0].x - first[0].x;
+            assert!((pitch - height * cadcraft_doc::library::INSULATION_PITCH_RATIO).abs() < 1e-8);
+        }
     }
 
     fn gas() -> Linetype {

@@ -14,12 +14,12 @@ pub const INSULATION_SHAPE_FILE: &str = "cadcraft-insulation.shx";
 /// Horizontal distance between consecutive crowns relative to the total height.
 pub const INSULATION_PITCH_RATIO: f64 = 494. / 1400.;
 
-fn insulation(thickness_mm: u16) -> Linetype {
-    let thickness = f64::from(thickness_mm) / 25.4;
+fn insulation() -> Linetype {
+    let thickness = 100.0 / 25.4;
     let period = thickness * INSULATION_PITCH_RATIO;
     Linetype {
-        name: format!("SOFT_INSULATION_{thickness_mm}"),
-        description: format!("Soft insulation, {thickness_mm} mm at scale 1 in a millimetre drawing"),
+        name: "SOFT_INSULATION_100".into(),
+        description: "Soft insulation, 100 mm at linetype scale 1 in a millimetre drawing".into(),
         pattern: vec![DashElement {
             shape: Some(1),
             style: Some(INSULATION_SHAPE_FILE.into()),
@@ -71,7 +71,7 @@ pub fn standard_linetypes() -> Vec<Linetype> {
         },
         s("ZIGZAG", "Zig zag /\\/\\/\\/\\/", &[0.0001, -0.2, 0.0001, -0.2]),
     ];
-    types.extend([40, 45, 60, 80, 100, 120, 140, 145, 160, 180, 200, 240, 300].into_iter().map(insulation));
+    types.push(insulation());
     types
 }
 
