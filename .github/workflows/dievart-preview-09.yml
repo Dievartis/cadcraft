@@ -14,6 +14,7 @@ env:
   TAG: dievart-preview-0.9
 jobs:
   windows:
+    name: Build validated Preview 0.9 for Windows x64
     if: github.repository == 'Dievartis/cadcraft' && github.ref == 'refs/heads/release-assets/preview-0.9'
     runs-on: windows-latest
     timeout-minutes: 120
