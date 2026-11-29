@@ -137,7 +137,10 @@ impl Interactive for HatchPickM {
         match self.mode {
             None => Prompt::new("Enter what to pick", Accept::TEXT).kw(&MODES),
             Some(PickMode::Points) => Prompt::new("Pick internal point", Accept::POINT).kw(&["Undo"]),
-            Some(PickMode::TileRect) => Prompt::new(if self.picks.is_empty() { "Pick first corner of tile" } else { "Pick opposite corner of tile" }, Accept::POINT),
+            Some(PickMode::TileRect) => {
+                Prompt::new(if self.picks.is_empty() { "Pick first corner of tile" } else { "Pick opposite corner of tile" }, Accept::POINT)
+                    .kw(&["Undo"])
+            }
             Some(PickMode::Objects) => Prompt::new("Select objects", Accept::SELECT).kw(&["Undo"]),
             Some(PickMode::Origin) => Prompt::new("Specify the pattern origin", Accept::POINT),
             Some(PickMode::Hatch) => Prompt::new("Select hatch object", Accept::SELECT),
