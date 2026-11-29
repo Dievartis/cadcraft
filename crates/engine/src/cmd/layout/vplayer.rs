@@ -109,7 +109,7 @@ fn parse_color(t: &str) -> Result<Color> {
 fn viewport_at(s: &Session, p: Vec2) -> Option<Handle> {
     let st = s.state().ok()?;
     let at = match st.active_viewport() {
-        Some((_, vp)) => vp.center.xy() + (p - vp.view_center) * (vp.height / vp.view_height),
+        Some((_, vp)) => vp.model_to_paper(p),
         None => p,
     };
     super::viewports::viewport_at(s, at)
@@ -344,13 +344,13 @@ impl Interactive for VplayerM {
             Stage::Color => Prompt::new("Enter color name or number (1-255)", NAME).kw(&["Truecolor"]),
             Stage::TrueColor => Prompt::new("Red, Green, Blue", NAME),
             Stage::Layers(c) => {
-                let what = match c {
-                    Change::Freeze => "to freeze",
-                    Change::Thaw => "to thaw",
-                    Change::Reset => "to reset",
-                    Change::Color(_) => "to change color",
+                let msg = match c {
+                    Change::Freeze => "Enter layer name(s) to freeze",
+                    Change::Thaw => "Enter layer name(s) to thaw",
+                    Change::Reset => "Enter layer name(s) to reset",
+                    Change::Color(_) => "Enter layer name(s) to change color",
                 };
-                Prompt::new(format!("Enter layer name(s) {what}"), NAME)
+                Prompt::new(msg, NAME)
             }
             Stage::Apply(..) => {
                 if active(s).is_some() {

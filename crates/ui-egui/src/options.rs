@@ -10,25 +10,30 @@
 //! |---|---|
 //! | `theme` | `"system"`, `"light"` or `"dark"` |
 //! | `animations` | `"system"`, `"on"` or `"off"`: dialog and menu fades and smoothed scrolling |
-//! | `interfaceLanguage` | `"auto"`, `"en"`, `"uk"`, `"pt-BR"`, `"de"`, `"es"`, `"cs"`, `"ru"`, `"fr"`, `"zh"`, `"it"`, `"ko"`, `"sv"`, `"ar"`, `"hu"`, `"tr"` or `"el"` |
+//! | `interfaceLanguage` | `"auto"`, `"en"`, `"uk"`, `"pt-BR"`, `"de"`, `"es"`, `"cs"`, `"ru"`, `"fr"`, `"zh"`, `"it"`, `"ko"`, `"sv"`, `"ar"`, `"hu"`, `"tr"`, `"bs"`, `"vi"`, `"el"` or `"ka"` |
 //! | `saveFormat` | `"dxf"` or `"dwg"`: the format Save As suggests for new drawings |
 //! | `saveVersion` | `"2000"` … `"2018"`: the version drawings with no file yet are saved in |
 //! | `SAVETIME` | minutes between automatic saves, 0–600 (0: off) |
 //! | `SAVEFILEPATH` | the folder automatic saves go to |
-//! | `timeSensitiveRightClick` | while a command runs, a quick right-click is Enter and holding the button opens the shortcut menu (default); `false`: a right-click always opens the menu |
+//! | `ISAVEBAK` | 1: saving over a drawing keeps the previous file as `<name>.bak` (default); 0: no backup |
+//! | `timeSensitiveRightClick` | a quick right-click is Enter (between commands it runs what was typed, or repeats the last command) and holding the button opens the shortcut menu (default); `false`: `rightClickCommand` decides while a command runs, `rightClickDefault` and `rightClickEdit` between commands |
+//! | `rightClickDuration` | how long the right button is held to open the menu while a command runs, 100–2000 ms (250) |
+//! | `rightClickDefault`, `rightClickEdit` | with the time-sensitive right-click off, a right-click with no command running and nothing (`Default`) or something (`Edit`) selected: `"menu"` (the shortcut menu, default) or `"repeat"` (the last command) |
+//! | `rightClickCommand` | a right-click while a command runs, with the time-sensitive right-click off: `"menu"` (default), `"enter"`, or `"menuWithOptions"` (the menu when the prompt has options, else Enter) |
 //! | `systemCursor` | keep the system cursor visible over the drawing area |
 //! | `historyLines` | command-line history lines, 0–12 |
 //! | `modelBackground`, `paperBackground` | `"#rrggbb"`, or `null` for the default |
 //! | `selectionColor` | the colour selected objects are highlighted in: `"#rrggbb"`, or `null` for the theme's |
 //! | `snapMarkerSize` | object snap marker size in points, 5–31 |
 //! | `interfaceScale` | the interface's size, 0.5–3 (1: the system's own) |
+//! | `lockedLayersUnselectable` | objects on locked layers can't be picked or selected, only snapped to (default `false`) |
 //!
-//! SAVETIME and SAVEFILEPATH are the engine's autosave settings, kept with the autosave state
+//! SAVETIME, SAVEFILEPATH and ISAVEBAK are the engine's save settings, kept with the autosave state
 //! rather than in the profile.
 //!
-//! The profile variables and the interface preferences survive restarts: the host saves
-//! [`CadApp::profile_json`] under [`PROFILE_KEY`] next to the interface prefs and restores it with
-//! [`CadApp::load_profile`].
+//! The profile variables, the user's ALIASEDIT aliases and the interface preferences survive
+//! restarts: the host saves [`CadApp::profile_json`] under [`PROFILE_KEY`] next to the interface
+//! prefs and restores it with [`CadApp::load_profile`].
 
 mod dialog;
 
@@ -37,6 +42,8 @@ pub use dialog::dialog;
 use egui::Color32;
 use serde_json::{Map, Value, json};
 
+use cadcraft_engine::cmd::file::MAX_ALIAS_PROFILE_BYTES;
+
 use crate::CadApp;
 use crate::animation::AnimationPref;
 use crate::theme::{self, ThemePref};
@@ -44,8 +51,14 @@ use crate::theme::{self, ThemePref};
 /// The host storage key for [`CadApp::profile_json`].
 pub const PROFILE_KEY: &str = "cadcraft.profile";
 
-/// The largest saved profile [`CadApp::load_profile`] reads.
-const MAX_PROFILE_BYTES: usize = 64 * 1024;
+/// The largest saved profile [`CadApp::load_profile`] reads: everything [`CadApp::profile_json`]
+/// writes — a full ALIASEDIT alias set (up to [`MAX_ALIAS_PROFILE_BYTES`]) and the profile
+/// variables, colours and interface preferences — plus the JSON around them. A valid profile is
+/// never refused; anything larger is corrupt or hostile.
+pub const MAX_PROFILE_BYTES: usize = MAX_ALIAS_PROFILE_BYTES + PROFILE_OVERHEAD_BYTES;
+
+/// Room for the profile variables, the interface preferences and the JSON around them.
+const PROFILE_OVERHEAD_BYTES: usize = 64 * 1024;
 
 /// The longest SAVEFILEPATH the JSON form accepts.
 const MAX_PATH_CHARS: usize = 1024;
@@ -55,6 +68,66 @@ pub const SNAP_MARKER_SIZES: std::ops::RangeInclusive<f32> = 5.0..=31.0;
 
 /// Interface scales the JSON form accepts (1: the system's own size).
 pub const INTERFACE_SCALES: std::ops::RangeInclusive<f32> = 0.5..=3.0;
+
+/// How long a right-click may be held before it opens the menu, in milliseconds.
+pub const RIGHT_CLICK_DURATIONS: std::ops::RangeInclusive<u32> = 100..=2000;
+
+/// What a right-click does with no command running (Right-Click Customization's Default and Edit
+/// modes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdleClick {
+    /// Repeat the last command.
+    Repeat,
+    /// The shortcut menu.
+    #[default]
+    Menu,
+}
+
+impl IdleClick {
+    pub const ALL: [IdleClick; 2] = [IdleClick::Repeat, IdleClick::Menu];
+
+    /// The JSON name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IdleClick::Repeat => "repeat",
+            IdleClick::Menu => "menu",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<IdleClick> {
+        IdleClick::ALL.into_iter().find(|c| c.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+/// What a right-click does while a command runs with the time-sensitive right-click off
+/// (Right-Click Customization's Command mode).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandClick {
+    /// Enter.
+    Enter,
+    /// The shortcut menu, always.
+    #[default]
+    Menu,
+    /// The shortcut menu when the prompt has options, else Enter.
+    MenuWithOptions,
+}
+
+impl CommandClick {
+    pub const ALL: [CommandClick; 3] = [CommandClick::Enter, CommandClick::Menu, CommandClick::MenuWithOptions];
+
+    /// The JSON name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CommandClick::Enter => "enter",
+            CommandClick::Menu => "menu",
+            CommandClick::MenuWithOptions => "menuWithOptions",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<CommandClick> {
+        CommandClick::ALL.into_iter().find(|c| c.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+}
 
 /// The interface's own preferences (the drafting ones are engine settings).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,11 +140,24 @@ pub struct UiOptions {
     pub snap_marker_size: f32,
     /// The selection highlight colour; `None` keeps the theme's.
     pub selection_color: Option<Color32>,
-    /// While a command runs: a quick right-click is Enter and a held one opens the shortcut menu
-    /// (AutoCAD's time-sensitive right-click). Off: a right-click always opens the menu.
+    /// A quick right-click is Enter and a held one opens the shortcut menu (AutoCAD's
+    /// time-sensitive right-click). Between commands that Enter runs what was typed, or repeats
+    /// the last command; with neither, the click opens the shortcut menu. Off:
+    /// [`Self::right_click_command`] decides while a command runs, and [`Self::right_click_default`]
+    /// and [`Self::right_click_edit`] between commands.
     pub time_sensitive_right_click: bool,
+    /// How long the right button is held to open the menu while a command runs, in milliseconds.
+    pub right_click_hold_ms: u32,
+    /// A right-click with no command running and nothing selected (Default mode) or a selection
+    /// (Edit mode), with the time-sensitive right-click off.
+    pub right_click_default: IdleClick,
+    pub right_click_edit: IdleClick,
+    /// A right-click while a command runs, with the time-sensitive right-click off.
+    pub right_click_command: CommandClick,
     /// The size of every menu, palette, dialog and the command line (1: the system's own).
     pub interface_scale: f32,
+    /// Objects on locked layers can't be picked or selected; they are still snapped to.
+    pub locked_unselectable: bool,
 }
 
 impl Default for UiOptions {
@@ -82,7 +168,12 @@ impl Default for UiOptions {
             snap_marker_size: theme::SNAP_MARKER,
             selection_color: None,
             time_sensitive_right_click: true,
+            right_click_hold_ms: (crate::context_menu::HOLD_SECS * 1000.0) as u32,
+            right_click_default: IdleClick::Menu,
+            right_click_edit: IdleClick::Menu,
+            right_click_command: CommandClick::Menu,
             interface_scale: 1.0,
+            locked_unselectable: false,
         }
     }
 }
@@ -136,9 +227,13 @@ pub fn route(app: &mut CadApp, id: &str, params: &Value) -> Option<Result<Value,
 struct UiChanges {
     theme: Option<ThemePref>,
     animations: Option<AnimationPref>,
+    palette_sections: Option<crate::sections::SectionsMode>,
     language: Option<crate::i18n::Preference>,
     save_format: Option<crate::SaveFormat>,
     system_cursor: Option<bool>,
+    catalogue_tools: Option<bool>,
+    architecture_tools: Option<bool>,
+    network_libraries: Option<[bool; 4]>,
     history_lines: Option<usize>,
     model_background: Option<Option<Color32>>,
     paper_background: Option<Option<Color32>>,
@@ -147,8 +242,16 @@ struct UiChanges {
     save_version: Option<crate::SaveVersion>,
     savetime: Option<u32>,
     savefilepath: Option<String>,
+    isavebak: Option<bool>,
     time_sensitive_right_click: Option<bool>,
+    right_click_hold_ms: Option<u32>,
+    right_click_default: Option<IdleClick>,
+    right_click_edit: Option<IdleClick>,
+    right_click_command: Option<CommandClick>,
     interface_scale: Option<f32>,
+    locked_unselectable: Option<bool>,
+    /// The refrigerant tube sizes a new link starts with, mm (`Some(None)`: the built-in size): liquid, gas, high/low-pressure gas.
+    refrigerant: [Option<Option<f64>>; 3],
 }
 
 fn color_param(key: &str, v: &Value) -> Result<Option<Color32>, String> {
@@ -164,12 +267,31 @@ fn parse_ui(key: &str, v: &Value, c: &mut UiChanges) -> Result<bool, String> {
     match key {
         "theme" => c.theme = Some(ThemePref::parse(text()?).ok_or("theme must be system, light or dark")?),
         "animations" => c.animations = Some(AnimationPref::parse(text()?).ok_or("animations must be system, on or off")?),
+        "paletteSections" => {
+            c.palette_sections = Some(crate::sections::SectionsMode::parse(text()?).ok_or("paletteSections must be open, closed or remember")?)
+        }
         "interfaceLanguage" => {
             c.language = Some(
                 crate::i18n::Preference::parse(text()?).ok_or_else(|| format!("interfaceLanguage must be {}", crate::i18n::Preference::codes()))?,
             )
         }
+        "refrigerantLiquid" | "refrigerantGas" | "refrigerantHpGas" => {
+            let i = REFRIGERANT_KEYS.iter().position(|k| *k == key).unwrap_or(0);
+            let bad = || format!("{key} must be a tube size in inches (3/8, 1 1/8), in millimetres, or null");
+            c.refrigerant[i] = Some(match v {
+                Value::Null => None,
+                Value::String(t) if t.trim().is_empty() => None,
+                Value::Number(n) => Some(n.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(bad)?),
+                Value::String(t) => Some(cadcraft_doc::parse_refrigerant_size(t).ok_or_else(bad)?),
+                _ => return Err(bad()),
+            });
+        }
         "saveFormat" => c.save_format = Some(crate::SaveFormat::parse(text()?).ok_or("saveFormat must be dxf or dwg")?),
+        "architectureTools" => c.architecture_tools = Some(v.as_bool().ok_or("architectureTools must be true or false")?),
+        "catalogueTools" => c.catalogue_tools = Some(v.as_bool().ok_or("catalogueTools must be true or false")?),
+        "networkLibraries" => {
+            c.network_libraries = Some(serde_json::from_value(v.clone()).map_err(|_| "networkLibraries must contain four booleans")?);
+        }
         "systemCursor" => c.system_cursor = Some(v.as_bool().ok_or("systemCursor must be true or false")?),
         "historyLines" => {
             let n = v.as_u64().filter(|n| *n <= crate::cmdline::MAX_LINES as u64).ok_or("historyLines must be a whole number from 0 to 12")?;
@@ -191,6 +313,18 @@ fn parse_ui(key: &str, v: &Value, c: &mut UiChanges) -> Result<bool, String> {
             c.save_version = Some(crate::SaveVersion::parse(name.trim()).ok_or("saveVersion must be 2000, 2004, 2007, 2010, 2013 or 2018")?);
         }
         "timeSensitiveRightClick" => c.time_sensitive_right_click = Some(v.as_bool().ok_or("timeSensitiveRightClick must be true or false")?),
+        "rightClickDuration" => {
+            let (lo, hi) = (f64::from(*RIGHT_CLICK_DURATIONS.start()), f64::from(*RIGHT_CLICK_DURATIONS.end()));
+            let n =
+                v.as_f64().filter(|n| n.is_finite() && (lo..=hi).contains(n)).ok_or("rightClickDuration must be from 100 to 2000 milliseconds")?;
+            c.right_click_hold_ms = Some(n.round() as u32);
+        }
+        "rightClickDefault" => c.right_click_default = Some(IdleClick::parse(text()?).ok_or("rightClickDefault must be menu or repeat")?),
+        "rightClickEdit" => c.right_click_edit = Some(IdleClick::parse(text()?).ok_or("rightClickEdit must be menu or repeat")?),
+        "rightClickCommand" => {
+            c.right_click_command = Some(CommandClick::parse(text()?).ok_or("rightClickCommand must be menu, enter or menuWithOptions")?)
+        }
+        "lockedLayersUnselectable" => c.locked_unselectable = Some(v.as_bool().ok_or("lockedLayersUnselectable must be true or false")?),
         k if k.eq_ignore_ascii_case("SAVETIME") => {
             let max = cadcraft_engine::autosave::MAX_SAVETIME;
             let n = v
@@ -203,6 +337,10 @@ fn parse_ui(key: &str, v: &Value, c: &mut UiChanges) -> Result<bool, String> {
             let p = v.as_str().map(str::trim).filter(|p| p.chars().count() <= MAX_PATH_CHARS && !p.chars().any(char::is_control));
             c.savefilepath = Some(p.ok_or("SAVEFILEPATH must be a folder path")?.to_string());
         }
+        k if k.eq_ignore_ascii_case("ISAVEBAK") => {
+            let on = v.as_bool().or_else(|| v.as_i64().filter(|n| matches!(n, 0 | 1)).map(|n| n == 1));
+            c.isavebak = Some(on.ok_or("ISAVEBAK must be 0 or 1")?);
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -214,8 +352,12 @@ fn ui_json(app: &CadApp) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("theme".into(), json!(app.ui.theme.as_str()));
     m.insert("animations".into(), json!(app.ui.animations.as_str()));
+    m.insert("paletteSections".into(), json!(app.ui.sections.mode.as_str()));
     m.insert("interfaceLanguage".into(), json!(app.ui.interface_language.code()));
     m.insert("saveFormat".into(), json!(app.ui.save_format.as_str()));
+    m.insert("architectureTools".into(), json!(app.ui.architecture_tools));
+    m.insert("catalogueTools".into(), json!(app.ui.catalogue_tools));
+    m.insert("networkLibraries".into(), json!(app.ui.network_libraries));
     m.insert("systemCursor".into(), json!(app.ui.system_cursor));
     m.insert("historyLines".into(), json!(app.ui.history_lines));
     m.insert("modelBackground".into(), color_json(o.model_background));
@@ -223,10 +365,19 @@ fn ui_json(app: &CadApp) -> Map<String, Value> {
     m.insert("selectionColor".into(), color_json(o.selection_color));
     m.insert("snapMarkerSize".into(), json!(o.snap_marker_size));
     m.insert("interfaceScale".into(), json!(o.interface_scale));
+    for (key, mm) in REFRIGERANT_KEYS.iter().zip(refrigerant_defaults(app)) {
+        m.insert((*key).into(), json!(mm));
+    }
     m.insert("saveVersion".into(), json!(app.ui.save_version));
     m.insert("SAVETIME".into(), json!(cadcraft_engine::autosave::savetime()));
     m.insert("SAVEFILEPATH".into(), json!(cadcraft_engine::autosave::savefilepath()));
+    m.insert("ISAVEBAK".into(), json!(i32::from(cadcraft_engine::autosave::isavebak())));
     m.insert("timeSensitiveRightClick".into(), json!(o.time_sensitive_right_click));
+    m.insert("rightClickDuration".into(), json!(o.right_click_hold_ms));
+    m.insert("rightClickDefault".into(), json!(o.right_click_default.as_str()));
+    m.insert("rightClickEdit".into(), json!(o.right_click_edit.as_str()));
+    m.insert("rightClickCommand".into(), json!(o.right_click_command.as_str()));
+    m.insert("lockedLayersUnselectable".into(), json!(o.locked_unselectable));
     m
 }
 
@@ -261,11 +412,23 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
     if let Some(a) = ui.animations {
         app.ui.animations = a;
     }
+    if let Some(m) = ui.palette_sections {
+        app.ui.sections.set_mode(m);
+    }
     if let Some(l) = ui.language {
         app.ui.interface_language = l;
     }
     if let Some(f) = ui.save_format {
         app.ui.save_format = f;
+    }
+    if let Some(b) = ui.architecture_tools {
+        app.ui.architecture_tools = b;
+    }
+    if let Some(b) = ui.catalogue_tools {
+        app.ui.catalogue_tools = b;
+    }
+    if let Some(libraries) = ui.network_libraries {
+        app.ui.network_libraries = libraries;
     }
     if let Some(b) = ui.system_cursor {
         app.ui.system_cursor = b;
@@ -288,6 +451,12 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
     if let Some(n) = ui.interface_scale {
         app.options.interface_scale = n;
     }
+    let pipe = &mut app.session.last_used.pipe;
+    for (i, c) in ui.refrigerant.iter().enumerate() {
+        if let Some(mm) = *c {
+            *[&mut pipe.liquid_mm, &mut pipe.gas_mm, &mut pipe.gas2_mm][i] = mm;
+        }
+    }
     if let Some(v) = ui.save_version {
         app.ui.save_version = v.year().to_string();
     }
@@ -297,40 +466,100 @@ fn run_json(app: &mut CadApp, params: &Value) -> Result<Value, String> {
     if let Some(p) = &ui.savefilepath {
         cadcraft_engine::autosave::set_savefilepath(p);
     }
+    if let Some(b) = ui.isavebak {
+        cadcraft_engine::autosave::set_isavebak(b);
+    }
     if let Some(b) = ui.time_sensitive_right_click {
         app.options.time_sensitive_right_click = b;
     }
+    if let Some(b) = ui.locked_unselectable {
+        app.options.locked_unselectable = b;
+    }
+    apply_right_click(&mut app.options, &ui);
     Ok(report(app))
+}
+
+/// The option keys of the refrigerant tube sizes a new link starts with: liquid, gas, high/low-pressure gas.
+pub(crate) const REFRIGERANT_KEYS: [&str; 3] = ["refrigerantLiquid", "refrigerantGas", "refrigerantHpGas"];
+
+/// The sizes a new refrigerant link starts with, mm (`None`: the built-in one).
+pub(crate) fn refrigerant_defaults(app: &CadApp) -> [Option<f64>; 3] {
+    let p = &app.session.last_used.pipe;
+    [p.liquid_mm, p.gas_mm, p.gas2_mm]
+}
+
+/// Right-Click Customization's settings (the time-sensitive switch aside) from `c`.
+fn apply_right_click(o: &mut UiOptions, c: &UiChanges) {
+    if let Some(ms) = c.right_click_hold_ms {
+        o.right_click_hold_ms = ms;
+    }
+    if let Some(m) = c.right_click_default {
+        o.right_click_default = m;
+    }
+    if let Some(m) = c.right_click_edit {
+        o.right_click_edit = m;
+    }
+    if let Some(m) = c.right_click_command {
+        o.right_click_command = m;
+    }
 }
 
 /// The interface preferences back to their defaults (the interface language stays).
 fn reset_ui(app: &mut CadApp) {
-    let d = crate::UiState::default();
-    app.ui.theme = d.theme;
-    app.ui.animations = d.animations;
-    app.ui.save_format = d.save_format;
-    app.ui.save_version = d.save_version;
+    // Everything interface, back to its defaults: a hidden menu bar, tool bar, palettes or
+    // panels and a rearranged panel layout come back — once the menu bar is hidden there may be
+    // no other way to reach the toggles (#1240). The interface language stays; the open dialog,
+    // the start tab, the recent files and the remembered folders are state, not preferences, and
+    // stay too. The user's keyboard shortcuts are their own customisation, which Window > Reset
+    // Palettes keeps as well: a reset meant to bring a bar back must not lose them.
+    let (language, dialog, start_tab) = (app.ui.interface_language, app.ui.dialog.take(), app.ui.start_tab);
+    let recent_files = std::mem::take(&mut app.ui.recent_files);
+    let shortcuts = std::mem::take(&mut app.ui.shortcuts);
+    let (last_lisp_dir, last_pgp_dir) = (app.ui.last_lisp_dir.take(), app.ui.last_pgp_dir.take());
+    app.ui = crate::UiState {
+        interface_language: language,
+        dialog,
+        start_tab,
+        recent_files,
+        shortcuts,
+        last_lisp_dir,
+        last_pgp_dir,
+        ..Default::default()
+    };
+    // Where the host has no native menu bar the in-window one is the only menu: the reset must
+    // leave it in place (#1240).
+    app.ui.in_window_menu = !app.native_menus;
     app.ui.system_cursor = app.system_cursor_default;
-    app.ui.history_lines = d.history_lines;
+    app.ui.catalogue_tools = false;
+    app.ui.architecture_tools = false;
+    app.ui.network_libraries = [false; 4];
     app.options = UiOptions::default();
 }
 
 impl CadApp {
     /// The user profile kept across restarts, as JSON for the host's storage ([`PROFILE_KEY`]):
-    /// the engine's profile variables and the interface preferences the interface prefs
-    /// ([`CadApp::prefs_json`]) and the desktop workspace file (panels, command line) do not
-    /// already keep.
+    /// the engine's profile variables, the user's aliases (ALIASEDIT, not drawing data) and the
+    /// interface preferences the interface prefs ([`CadApp::prefs_json`]) and the desktop
+    /// workspace file (panels, command line) do not already keep.
     pub fn profile_json(&self) -> String {
         json!({
             "version": 1,
             "sysvars": cadcraft_engine::cmd::options::profile(&self.session),
+            "aliases": cadcraft_engine::cmd::file::alias_profile(),
             "systemCursor": self.ui.system_cursor,
+            "catalogueTools": self.ui.catalogue_tools,
+            "architectureTools": self.ui.architecture_tools,
             "modelBackground": color_json(self.options.model_background),
             "paperBackground": color_json(self.options.paper_background),
             "selectionColor": color_json(self.options.selection_color),
             "snapMarkerSize": self.options.snap_marker_size,
             "timeSensitiveRightClick": self.options.time_sensitive_right_click,
+            "rightClickDuration": self.options.right_click_hold_ms,
+            "rightClickDefault": self.options.right_click_default.as_str(),
+            "rightClickEdit": self.options.right_click_edit.as_str(),
+            "rightClickCommand": self.options.right_click_command.as_str(),
             "interfaceScale": self.options.interface_scale,
+            "lockedLayersUnselectable": self.options.locked_unselectable,
         })
         .to_string()
     }
@@ -345,13 +574,37 @@ impl CadApp {
         if let Some(vars) = v.get("sysvars") {
             cadcraft_engine::cmd::options::restore(&mut self.session, vars);
         }
+        // The user's aliases (ALIASEDIT) are settings, not drawing data; a malformed section is
+        // skipped by the engine without touching the aliases already in use.
+        if let Some(aliases) = v.get("aliases") {
+            cadcraft_engine::cmd::file::restore_aliases(aliases);
+        }
         let mut c = UiChanges::default();
-        for key in
-            ["systemCursor", "modelBackground", "paperBackground", "selectionColor", "snapMarkerSize", "timeSensitiveRightClick", "interfaceScale"]
-        {
+        for key in [
+            "catalogueTools",
+            "architectureTools",
+            "systemCursor",
+            "modelBackground",
+            "paperBackground",
+            "selectionColor",
+            "snapMarkerSize",
+            "timeSensitiveRightClick",
+            "rightClickDuration",
+            "rightClickDefault",
+            "rightClickEdit",
+            "rightClickCommand",
+            "interfaceScale",
+            "lockedLayersUnselectable",
+        ] {
             if let Some(value) = v.get(key) {
                 let _ = parse_ui(key, value, &mut c);
             }
+        }
+        if let Some(b) = c.architecture_tools {
+            self.ui.architecture_tools = b;
+        }
+        if let Some(b) = c.catalogue_tools {
+            self.ui.catalogue_tools = b;
         }
         // A saved `false` leaves the host's default (`set_system_cursor_default`) in place.
         if c.system_cursor == Some(true) {
@@ -366,14 +619,39 @@ impl CadApp {
         if let Some(sel) = c.selection_color {
             self.options.selection_color = sel;
         }
+        if let Some(b) = c.locked_unselectable {
+            self.options.locked_unselectable = b;
+        }
         if let Some(n) = c.snap_marker_size {
             self.options.snap_marker_size = n;
         }
         if let Some(b) = c.time_sensitive_right_click {
             self.options.time_sensitive_right_click = b;
         }
+        apply_right_click(&mut self.options, &c);
         if let Some(n) = c.interface_scale {
             self.options.interface_scale = n;
+        }
+    }
+}
+
+/// Hand the drawing the preferences it needs as a view (not an edit: a drawing without changes
+/// stays without changes): objects on locked layers selectable or not.
+pub fn sync_view(app: &mut CadApp) {
+    let want = app.options.locked_unselectable;
+    let Ok(st) = app.session.state_mut() else { return };
+    if st.doc.locked_unselectable == want {
+        return;
+    }
+    // In the Block Editor `doc` is the editor's drawing: it follows too, and its own record of
+    // unsaved changes stays as it was (the drawing itself follows once the editor closes).
+    let clean = if st.block_edit.is_some() { !st.block_unsaved() } else { !st.is_dirty() };
+    std::sync::Arc::make_mut(&mut st.doc).locked_unselectable = want;
+    if clean {
+        let doc = st.doc.clone();
+        match st.block_edit.as_mut() {
+            Some(b) => b.saved = doc,
+            None => st.saved = doc,
         }
     }
 }
@@ -390,5 +668,17 @@ mod tests {
         for bad in ["#+f+0+0", "", "#fff", "#gggggg", "#12345678", "#ééé", "#1234567"] {
             assert_eq!(parse_hex(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn idle_and_command_clicks_parse_their_names() {
+        for c in IdleClick::ALL {
+            assert_eq!(IdleClick::parse(c.as_str()), Some(c));
+        }
+        for c in CommandClick::ALL {
+            assert_eq!(CommandClick::parse(c.as_str()), Some(c));
+        }
+        assert_eq!(IdleClick::parse("enter"), None);
+        assert_eq!(CommandClick::parse("repeat"), None);
     }
 }

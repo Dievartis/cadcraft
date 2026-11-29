@@ -11,7 +11,7 @@ pub(super) fn run_linear(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let at = point_req("dimlinear", p, "at")?;
     let rot = p.get("rotation").and_then(Value::as_f64).map(f64::to_radians);
-    let k = dim(s, linear_kind(a, b, at, rot, false), at, a, b, Vec2::ZERO, str_param(p, "text").unwrap_or(""));
+    let k = dim(s, linear_kind(a, b, at, rot, false, 0.0), at, a, b, Vec2::ZERO, str_param(p, "text").unwrap_or(""));
     Ok(json!({ "handle": add_dim(s, k)?.hex() }))
 }
 
@@ -133,11 +133,37 @@ pub(super) struct LinearM {
     selecting: bool,
     /// Asking for the dimension line angle (Rotated).
     rotating: bool,
+    /// A selected circle (centre, radius): measured across its diameter along the dimension line.
+    circle: Option<(Vec2, f64)>,
+    /// Multiple: after placing one dimension, ask for the next one's first origin.
+    multiple: bool,
 }
 
 impl LinearM {
     pub(super) fn new(aligned: bool) -> Self {
-        LinearM { aligned, pts: Vec::new(), rotation: None, text: DimText::default(), selecting: false, rotating: false }
+        LinearM {
+            aligned,
+            pts: Vec::new(),
+            rotation: None,
+            text: DimText::default(),
+            selecting: false,
+            rotating: false,
+            circle: None,
+            multiple: false,
+        }
+    }
+
+    /// The extension line origins and the kind of the dimension placed at `at`. A selected circle
+    /// is measured between the ends of its diameter along the dimension line, whichever way the
+    /// line runs (with a turned UCS, Horizontal is not world horizontal).
+    fn placed(&self, s: &Session, at: Vec2) -> Option<(Vec2, Vec2, DimKind)> {
+        let (&a, &b) = (self.pts.first()?, self.pts.get(1)?);
+        let kind = linear_kind(a, b, at, self.rotation, self.aligned, s.input_ucs().rotation());
+        if let (Some((c, r)), DimKind::Linear { rotation }) = (self.circle, kind) {
+            let d = Vec2::from_angle(rotation) * r;
+            return Some((c - d, c + d, kind));
+        }
+        Some((a, b, kind))
     }
 }
 
@@ -156,7 +182,7 @@ impl Interactive for LinearM {
             return Prompt::new("Select object to dimension", Accept::POINT);
         }
         match self.pts.len() {
-            0 => Prompt::new("Specify first extension line origin", Accept::POINT).default("select object"),
+            0 => Prompt::new("Specify first extension line origin", Accept::POINT).kw(&["Multiple"]).default("select object"),
             1 => Prompt::new("Specify second extension line origin", Accept::POINT).base_opt(self.pts.first().copied()),
             // Once the orientation is forced, only the text options remain.
             _ if self.aligned || self.rotation.is_some() => {
@@ -186,8 +212,14 @@ impl Interactive for LinearM {
                     s.echo("*Invalid selection*");
                     return Ok(Step::Continue);
                 };
-                let seg =
-                    s.doc()?.entity(h).and_then(|e| e.kind.prims().into_iter().find_map(|pr| if let Prim::Seg(sg) = pr { Some(sg) } else { None }));
+                // The segment nearest the pick, so a polyline is dimensioned along the segment clicked (#3014).
+                let seg = s.doc()?.entity(h).and_then(|e| {
+                    e.kind
+                        .prims()
+                        .into_iter()
+                        .filter_map(|pr| if let Prim::Seg(sg) = pr { Some(sg) } else { None })
+                        .min_by(|x, y| x.closest(p).dist(p).total_cmp(&y.closest(p).dist(p)))
+                });
                 match seg {
                     Some(sg @ Segment::Line(_)) | Some(sg @ Segment::Arc { .. }) => {
                         self.pts = vec![sg.start(), sg.end()];
@@ -195,7 +227,11 @@ impl Interactive for LinearM {
                     }
                     None => {
                         if let Some((c, r)) = circle_of(s, h) {
-                            self.pts = vec![c - Vec2::X * r, c + Vec2::X * r];
+                            // Across the diameter along the UCS X axis, until the dimension line
+                            // says which way to measure.
+                            let x = Vec2::from_angle(s.input_ucs().rotation());
+                            self.pts = vec![c - x * r, c + x * r];
+                            self.circle = Some((c, r));
                             self.selecting = false;
                         } else {
                             s.echo("Object cannot be dimensioned this way.");
@@ -206,8 +242,13 @@ impl Interactive for LinearM {
             return Ok(Step::Continue);
         }
         match (self.pts.len(), i) {
+            (0, Input::Enter) if self.multiple => Ok(Step::Done),
             (0, Input::Enter) => {
                 self.selecting = true;
+                Ok(Step::Continue)
+            }
+            (0, Input::Keyword(k)) if k == "Multiple" => {
+                self.multiple = true;
                 Ok(Step::Continue)
             }
             (n, Input::Point(p)) if n < 2 => {
@@ -215,20 +256,26 @@ impl Interactive for LinearM {
                 Ok(Step::Continue)
             }
             (_, Input::Point(at)) => {
-                let (Some(&a), Some(&b)) = (self.pts.first(), self.pts.get(1)) else { return Ok(Step::Continue) };
-                let k = self.text.apply(dim(s, linear_kind(a, b, at, self.rotation, self.aligned), at, a, b, Vec2::ZERO, ""));
+                let Some((a, b, kind)) = self.placed(s, at) else { return Ok(Step::Continue) };
+                let k = self.text.apply(dim(s, kind, at, a, b, Vec2::ZERO, ""));
                 add_dim(s, k)?;
                 if let Some(EntityKind::Dimension(d)) = s.last_dim.and_then(|h| s.doc().ok()?.entity(h).map(|e| e.kind.clone())) {
                     let st = s.doc()?.dim_style(&d.style).cloned().unwrap_or_default();
                     let g = cadcraft_render::dimension_geometry(&d, &st, 1.0);
                     s.echo(format!("Dimension text = {}", g.value));
                 }
-                Ok(Step::Done)
+                if self.multiple {
+                    self.pts.clear();
+                    self.circle = None;
+                    Ok(Step::Continue)
+                } else {
+                    Ok(Step::Done)
+                }
             }
             (_, Input::Keyword(k)) => {
                 match k.as_str() {
-                    "Horizontal" => self.rotation = Some(0.0),
-                    "Vertical" => self.rotation = Some(std::f64::consts::FRAC_PI_2),
+                    "Horizontal" => self.rotation = Some(s.input_ucs().rotation()),
+                    "Vertical" => self.rotation = Some(s.input_ucs().rotation() + std::f64::consts::FRAC_PI_2),
                     "Rotated" => self.rotating = true,
                     other => {
                         self.text.keyword(other);
@@ -243,7 +290,7 @@ impl Interactive for LinearM {
     fn preview(&self, s: &Session, c: Vec2) -> Vec<EntityKind> {
         match self.pts.as_slice() {
             [a] => vec![crate::cmd::helpers::line(*a, c)],
-            [a, b] => vec![self.text.apply(dim(s, linear_kind(*a, *b, c, self.rotation, self.aligned), c, *a, *b, Vec2::ZERO, ""))],
+            [_, _] => self.placed(s, c).map(|(a, b, kind)| self.text.apply(dim(s, kind, c, a, b, Vec2::ZERO, ""))).into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -312,12 +359,15 @@ impl Interactive for OrdinateM {
 
 pub(super) struct ChainM {
     baseline: bool,
+    /// Undo can remove every new link, but the dimension this command started from survives.
+    seed: Option<Handle>,
     created: Vec<Handle>,
 }
 
 impl ChainM {
-    pub(super) fn new(_s: &Session, baseline: bool) -> Self {
-        ChainM { baseline, created: Vec::new() }
+    /// Remember the starting dimension independently of links created by this command.
+    pub(super) fn new(s: &Session, baseline: bool) -> Self {
+        ChainM { baseline, seed: s.last_dim, created: Vec::new() }
     }
 }
 
@@ -338,6 +388,7 @@ impl Interactive for ChainM {
             .default("Select")
             .base_opt(last_linear(s).map(|d| if self.baseline { d.p13.xy() } else { d.p14.xy() }))
     }
+    /// Add a chain link or undo only links created since the command began.
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
         match i {
             Input::Point(p) => {
@@ -349,7 +400,7 @@ impl Interactive for ChainM {
             Input::Keyword(k) if k == "Undo" => {
                 if let Some(h) = self.created.pop() {
                     s.doc_mut()?.remove_entity(h);
-                    s.last_dim = self.created.last().copied();
+                    s.last_dim = self.created.last().copied().or(self.seed);
                 }
                 Ok(Step::Continue)
             }

@@ -12,7 +12,8 @@ use crate::animation::AnimationPref;
 use crate::theme::{ThemePref, Tokens};
 
 /// The tabs: (id in the dialog name, label).
-pub(super) const TABS: [(&str, &str); 6] = [
+pub(super) const TABS: [(&str, &str); 7] = [
+    ("workflow", "Drawing Setup"),
     ("display", "Display"),
     ("files", "Open and Save"),
     ("drafting", "Drafting"),
@@ -52,6 +53,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
             ui.add_space(4.0);
             let top = ui.cursor().top();
             match tab {
+                "workflow" => workflow(ui, &mut start),
                 "files" => files(app, ui, &mut changes),
                 "drafting" => drafting(app, ui, &mut changes, &mut start),
                 "selection" => selection(app, ui, &mut changes),
@@ -85,6 +87,32 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, name: &str, open: &mut bool
     }
 }
 
+fn workflow(ui: &mut egui::Ui, start: &mut Option<&'static str>) {
+    ui.label("Default drawing template");
+    let template = cadcraft_engine::cmd::file::qnew_template();
+    ui.label(if template.is_empty() { "None" } else { &template });
+    ui.horizontal(|ui| {
+        for (label, command) in [("Choose Default Template...", "ui.template.default"), ("Clear Default Template", "ui.template.clear")] {
+            if ui.button(label).clicked() {
+                *start = Some(command);
+            }
+        }
+    });
+    ui.label("The default template supplies units, layouts, paper sizes and title blocks for new drawings and startup.");
+    ui.separator();
+    for (label, command) in [
+        ("Drawing Units...", "units"),
+        ("Page Setup Manager...", "pagesetup"),
+        ("Keyboard Shortcuts...", "ui.shortcuts"),
+        ("Save as Template...", "ui.template.save"),
+    ] {
+        if ui.button(label).clicked() {
+            *start = Some(command);
+        }
+    }
+    ui.label("Units and paper changes affect the current drawing. Save it as a template to reuse those settings.");
+}
+
 fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Grid::new(id).num_columns(2).spacing(vec2(14.0, 8.0)).show(ui, add);
 }
@@ -98,6 +126,14 @@ fn theme_label(t: ThemePref) -> &'static str {
         ThemePref::System => crate::tl!("Use System Setting"),
         ThemePref::Light => crate::tl!("Light"),
         ThemePref::Dark => crate::tl!("Dark"),
+    }
+}
+
+fn sections_label(m: crate::sections::SectionsMode) -> &'static str {
+    match m {
+        crate::sections::SectionsMode::Open => crate::tl!("All open"),
+        crate::sections::SectionsMode::Closed => crate::tl!("All closed"),
+        crate::sections::SectionsMode::Remember => crate::tl!("Remember the last use"),
     }
 }
 
@@ -165,6 +201,19 @@ fn display(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
         }
         ui.end_row();
 
+        let sections_caption = ui.label(crate::tl!("Menu sections in the tabs"));
+        let mut sections = app.ui.sections.mode;
+        let sections_combo = craft_ui::ComboBox::from_id_salt("options_palette_sections").selected_text(sections_label(sections)).show_ui(ui, |ui| {
+            for m in crate::sections::SectionsMode::ALL {
+                ui.selectable_value(&mut sections, m, sections_label(m));
+            }
+        });
+        sections_combo.response.labelled_by(sections_caption.id);
+        if sections != app.ui.sections.mode {
+            changes.insert("paletteSections".into(), json!(sections.as_str()));
+        }
+        ui.end_row();
+
         let scale_caption = ui.label(crate::tl!("Interface scale"));
         let scale = app.options.interface_scale;
         let percent = |s: f32| format!("{} %", (s * 100.0).round());
@@ -178,6 +227,15 @@ fn display(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
         });
         scale_combo.response.labelled_by(scale_caption.id);
         ui.end_row();
+
+        for (i, (key, label)) in super::REFRIGERANT_KEYS
+            .iter()
+            .zip(["Refrigerant liquid tube", "Refrigerant gas tube", "Refrigerant high/low-pressure gas tube"])
+            .enumerate()
+        {
+            refrigerant_row(ui, label, key, super::refrigerant_defaults(app)[i], changes);
+            ui.end_row();
+        }
 
         let background_caption = ui.label(crate::tl!("Model background"));
         color_row(ui, app.options.model_background, Tokens::DARK.canvas, "modelBackground", changes, background_caption.id);
@@ -215,6 +273,30 @@ fn display(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
 }
 
 /// Files tab: save format and default version, new-drawing units, autosave interval and autosave file location; edits accumulate in `changes`.
+/// The inch sizes of the refrigerant tubes the Options offer.
+const TUBE_SIZES: [&str; 9] = ["1/4", "3/8", "1/2", "5/8", "3/4", "7/8", "1 1/8", "1 3/8", "1 5/8"];
+
+/// A row choosing the tube size a new refrigerant link starts with, or the built-in one.
+fn refrigerant_row(ui: &mut egui::Ui, label: &str, key: &str, current: Option<f64>, changes: &mut Map<String, Value>) {
+    let caption = ui.label(crate::i18n::t(label));
+    let same = |inches: &str| current.zip(cadcraft_doc::parse_refrigerant_size(inches)).is_some_and(|(a, b)| (a - b).abs() < 0.01);
+    let shown = match current {
+        None => crate::i18n::t("Built-in").to_string(),
+        Some(mm) => TUBE_SIZES.iter().find(|s| same(s)).map_or_else(|| format!("{mm} mm"), |s| format!("{s}\"")),
+    };
+    let combo = craft_ui::ComboBox::from_id_salt(("options_refrigerant", key)).selected_text(shown).show_ui(ui, |ui| {
+        if ui.selectable_label(current.is_none(), crate::i18n::t("Built-in")).clicked() && current.is_some() {
+            changes.insert(key.into(), Value::Null);
+        }
+        for s in TUBE_SIZES {
+            if ui.selectable_label(same(s), format!("{s}\"")).clicked() && !same(s) {
+                changes.insert(key.into(), json!(s));
+            }
+        }
+    });
+    combo.response.labelled_by(caption.id);
+}
+
 fn files(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
     grid(ui, "options_files", |ui| {
         save_format_row(ui, app, changes);
@@ -224,6 +306,8 @@ fn files(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
         units_row(ui, app, changes);
         ui.end_row();
         autosave_row(ui, changes);
+        ui.end_row();
+        backup_row(ui, changes);
         ui.end_row();
         savefile_row(ui, changes);
         ui.end_row();
@@ -282,6 +366,15 @@ fn autosave_row(ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
     let max = cadcraft_engine::autosave::MAX_SAVETIME;
     if ui.add(egui::DragValue::new(&mut minutes).range(0..=max).suffix(format!(" {}", crate::tl!("min")))).labelled_by(minutes_caption.id).changed() {
         changes.insert("SAVETIME".into(), json!(minutes));
+    }
+}
+
+/// ISAVEBAK: keep the previous file as `<name>.bak` when saving over a drawing.
+fn backup_row(ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
+    ui.label(crate::tl!("Backup copy"));
+    let mut bak = cadcraft_engine::autosave::isavebak();
+    if ui.checkbox(&mut bak, crate::tl!("Create backup copy with each save")).changed() {
+        changes.insert("ISAVEBAK".into(), json!(i32::from(bak)));
     }
 }
 
@@ -381,6 +474,14 @@ fn selection(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) 
         if left.checkbox(&mut grouping, crate::tl!("Object grouping")).changed() {
             changes.insert("PICKSTYLE".into(), json!((st.pickstyle & !1) | u8::from(grouping)));
         }
+        let mut locked = app.options.locked_unselectable;
+        if left
+            .checkbox(&mut locked, crate::tl!("Objects on locked layers can't be selected"))
+            .on_hover_text(crate::tl!("They are still shown and snapped to, like a blueprint."))
+            .changed()
+        {
+            changes.insert("lockedLayersUnselectable".into(), json!(locked));
+        }
         let mut qp = st.qpmode;
         if left.checkbox(&mut qp, crate::tl!("Show Quick Properties for selected objects")).changed() {
             changes.insert("QPMODE".into(), json!(i32::from(qp)));
@@ -448,8 +549,11 @@ fn heading(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.label(RichText::new(text).strong())
 }
 
-/// Visual Effect Settings: the selection area (window and crossing fills) and the objects the
-/// cursor never highlights (PREVIEWFILTER). Changes apply at once, as on the Options tabs.
+/// Visual Effect Settings: how the object under the cursor is highlighted (PREVIEWEFFECT: Dash,
+/// Thicken or Both, as AutoCAD offers it) and how selected objects are (SELECTIONEFFECT: dashed
+/// or redrawn in the selection colour), the selection area (window and crossing fills) and the
+/// objects the cursor never highlights (PREVIEWFILTER). Changes apply at once, as on the Options
+/// tabs.
 fn visual_effects(ctx: &egui::Context, st: &cadcraft_engine::Settings, open: &mut bool, changes: &mut Map<String, Value>) {
     let mut close = false;
     egui::Window::new(crate::tl!("Visual Effect Settings"))
@@ -462,6 +566,23 @@ fn visual_effects(ctx: &egui::Context, st: &cadcraft_engine::Settings, open: &mu
         .show(ctx, |ui| {
             ui.columns(2, |cols| {
                 let [left, right] = cols else { return };
+                heading(left, crate::tl!("Selection Preview Effect"));
+                left.horizontal(|ui| {
+                    for (v, label) in [(0u8, crate::tl!("Dash")), (1, crate::tl!("Thicken")), (2, crate::tl!("Both"))] {
+                        if ui.radio(st.previeweffect == v, label).clicked() {
+                            changes.insert("PREVIEWEFFECT".into(), json!(v));
+                        }
+                    }
+                });
+                heading(left, crate::tl!("Selected Objects Effect"));
+                left.horizontal(|ui| {
+                    for (v, label) in [(0u8, crate::tl!("Dashed")), (1, crate::tl!("Selection color"))] {
+                        if ui.radio(st.selectioneffect == v, label).clicked() {
+                            changes.insert("SELECTIONEFFECT".into(), json!(v));
+                        }
+                    }
+                });
+                left.add_space(6.0);
                 heading(left, crate::tl!("Selection Area Effect"));
                 let mut area = st.selectionarea;
                 if left.checkbox(&mut area, crate::tl!("Indicate selection area")).changed() {
@@ -526,8 +647,9 @@ fn aci_row(ui: &mut egui::Ui, current: u8, key: &str, changes: &mut Map<String, 
     });
 }
 
-/// Preferences tab: interface language, largest-array limit and time-sensitive right-click; edits accumulate in `changes`.
+/// Preferences tab: interface language, largest-array limit, time-sensitive right-click and the Right-Click Customization window; edits accumulate in `changes`.
 fn preferences(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {
+    let mut right_click = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique(RIGHT_CLICK)).unwrap_or(false));
     grid(ui, "options_preferences", |ui| {
         let language_caption = ui.label(crate::tl!("Interface language"));
         let mut lang = app.ui.interface_language;
@@ -559,7 +681,107 @@ fn preferences(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>
     if ui.checkbox(&mut timed, crate::tl!("Time-sensitive right-click: a quick click is Enter, holding opens the menu")).changed() {
         changes.insert("timeSensitiveRightClick".into(), json!(timed));
     }
-    hint(ui, crate::tl!("Turned off, a right-click while a command runs always opens the shortcut menu."));
+    hint(ui, crate::tl!("Turned off, a right-click while a command runs does what Right-Click Customization sets for Command mode."));
+    if ui.button(crate::tl!("Right-Click Customization...")).clicked() {
+        right_click = true;
+    }
+    if right_click {
+        right_click_window(&app.options, ui.ctx(), &mut right_click, changes);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(RIGHT_CLICK), right_click));
+}
+
+/// Whether the Right-Click Customization window is open (egui temp data).
+const RIGHT_CLICK: &str = "cc_options_right_click";
+
+/// Right-Click Customization (Options ▸ User Preferences): the time-sensitive right-click and its
+/// duration, and what a right-click does in Default, Edit and Command modes. Changes apply at
+/// once, as on the Options tabs.
+fn right_click_window(o: &super::UiOptions, ctx: &egui::Context, open: &mut bool, changes: &mut Map<String, Value>) {
+    use super::{CommandClick, IdleClick};
+    let mut close = false;
+    egui::Window::new(crate::tl!("Right-Click Customization"))
+        .id(egui::Id::unique("cc_right_click"))
+        .open(open)
+        .resizable(false)
+        .collapsible(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center())
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            let mut timed = o.time_sensitive_right_click;
+            if ui.checkbox(&mut timed, crate::tl!("Turn on time-sensitive right-click")).changed() {
+                changes.insert("timeSensitiveRightClick".into(), json!(timed));
+            }
+            ui.add_enabled_ui(o.time_sensitive_right_click, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(20.0);
+                    let caption = ui.label(crate::tl!("Longer click duration:"));
+                    let mut ms = o.right_click_hold_ms;
+                    let range = super::RIGHT_CLICK_DURATIONS;
+                    if ui.add(egui::DragValue::new(&mut ms).range(range).speed(10.0)).labelled_by(caption.id).changed() {
+                        changes.insert("rightClickDuration".into(), json!(ms));
+                    }
+                    ui.label(crate::tl!("milliseconds"));
+                });
+                hint(ui, crate::tl!("While a command runs, a quick click is Enter and a longer click opens the shortcut menu."));
+                hint(ui, crate::tl!("With no command running, a quick click repeats the last command or runs what was typed."));
+            });
+            ui.add_space(6.0);
+            // Like Command mode, Default and Edit modes decide only with the time-sensitive
+            // right-click off: with it on, a quick click is Enter and a longer one the menu.
+            ui.add_enabled_ui(!o.time_sensitive_right_click, |ui| {
+                for (title, note, key, current) in [
+                    (
+                        crate::tl!("Default Mode"),
+                        crate::tl!("No objects selected and no command running:"),
+                        "rightClickDefault",
+                        o.right_click_default,
+                    ),
+                    (crate::tl!("Edit Mode"), crate::tl!("Objects selected and no command running:"), "rightClickEdit", o.right_click_edit),
+                ] {
+                    heading(ui, title);
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        hint(ui, note);
+                        for (choice, label) in
+                            [(IdleClick::Repeat, crate::tl!("Repeat last command")), (IdleClick::Menu, crate::tl!("Shortcut Menu"))]
+                        {
+                            if ui.radio(current == choice, label).clicked() && current != choice {
+                                changes.insert(key.into(), json!(choice.as_str()));
+                            }
+                        }
+                    });
+                }
+            });
+            ui.add_enabled_ui(!o.time_sensitive_right_click, |ui| {
+                heading(ui, crate::tl!("Command Mode"));
+                ui.group(|ui| {
+                    ui.set_width(ui.available_width());
+                    hint(ui, crate::tl!("While a command runs:"));
+                    for (choice, label) in [
+                        (CommandClick::Enter, crate::tl!("ENTER")),
+                        (CommandClick::Menu, crate::tl!("Shortcut Menu: always enabled")),
+                        (CommandClick::MenuWithOptions, crate::tl!("Shortcut Menu: enabled when command options are present")),
+                    ] {
+                        if ui.radio(o.right_click_command == choice, label).clicked() && o.right_click_command != choice {
+                            changes.insert("rightClickCommand".into(), json!(choice.as_str()));
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(crate::tl!("Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+    if close {
+        *open = false;
+    }
 }
 
 fn profiles(app: &CadApp, ui: &mut egui::Ui, changes: &mut Map<String, Value>) {

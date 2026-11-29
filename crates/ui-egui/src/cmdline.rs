@@ -57,7 +57,8 @@ pub fn dyn_frame(app: &CadApp) -> Option<crate::dyninput::Frame> {
         return None;
     }
     let p = app.session.current_prompt().filter(cadcraft_engine::pointmod::accepts)?;
-    Some(crate::dyninput::Frame { base: p.base, cartesian: st.dynpi_cartesian, absolute: st.dynpi_absolute })
+    let ucs = app.session.input_ucs();
+    Some(crate::dyninput::Frame { base: p.base, cartesian: st.dynpi_cartesian || p.xy, absolute: st.dynpi_absolute, ucs })
 }
 
 /// Take Tab away from egui before it moves keyboard focus to the next widget (which would leave
@@ -102,7 +103,7 @@ fn tab(app: &mut CadApp) {
     {
         // Both values typed: Tab locks the second one as well.
         app.cmd.locked_second = Some(app.cmd.buffer.clone());
-    } else if let Some(s) = suggestions(&app.cmd.buffer).first() {
+    } else if let Some(s) = suggest(app, &app.cmd.buffer).first() {
         app.cmd.buffer = s.id.clone();
     }
 }
@@ -118,12 +119,41 @@ pub struct Suggestion {
     pub label: &'static str,
 }
 
-/// Matching command names/aliases for AutoComplete.
-fn suggestions(prefix: &str) -> Vec<Suggestion> {
+/// The label AutoComplete shows for a command a LISP routine defines.
+const LISP_LABEL: &str = "LISP command";
+
+/// AutoComplete for the command line's text: [`suggestions`] with the commands the active
+/// drawing's LISP defines, and a Greek word that is a command of its own there (an alias, a command
+/// the drawing's LISP defines) left as typed.
+fn suggest(app: &CadApp, prefix: &str) -> Vec<Suggestion> {
     if prefix.is_empty() || prefix.contains(' ') {
         return Vec::new();
     }
-    let p = prefix.to_ascii_lowercase();
+    suggestions(prefix, &crate::context_menu::lisp_commands(app), &|word| app.session.greek_word_is_a_command(word))
+}
+
+/// [`suggestions`] for what `session` can run, without the commands LISP defines.
+#[cfg(test)]
+fn suggestions_in(session: &cadcraft_engine::Session, prefix: &str) -> Vec<Suggestion> {
+    suggestions(prefix, &[], &|word| session.greek_word_is_a_command(word))
+}
+
+/// Matching command names/aliases for AutoComplete; `lisp` are the names of the commands LISP
+/// routines define (`c:` functions), listed after the registered commands whose name matches, or
+/// first when the whole name is typed: that is what Enter runs. `is_own_command` tells whether a
+/// Greek-layout word is a command of its own rather than the Latin name its keys type.
+fn suggestions(prefix: &str, lisp: &[String], is_own_command: &dyn Fn(&str) -> bool) -> Vec<Suggestion> {
+    if prefix.is_empty() || prefix.contains(' ') {
+        return Vec::new();
+    }
+    // Typed with the Greek keyboard layout (ΛΙΝ), it completes as the Latin name (LINE), unless the word
+    // as typed already names a command, alias or LISP command: that is what Enter runs.
+    let typed = prefix.to_ascii_lowercase();
+    let p = if cadcraft_engine::cmd::find_command(&cadcraft_engine::cmd::resolve_alias(&typed)).is_some() {
+        typed
+    } else {
+        cadcraft_engine::keyboard::latin_keys(prefix).filter(|_| !is_own_command(prefix)).unwrap_or(typed)
+    };
 
     let mut out: Vec<Suggestion> = Vec::new();
     let mut seen_ids: HashSet<&'static str> = HashSet::new();
@@ -148,7 +178,18 @@ fn suggestions(prefix: &str) -> Vec<Suggestion> {
         seen_ids.insert(c.id);
     }
 
-    // 3. Command alias prefix matches (for commands not yet added).
+    // 3. Commands LISP defines, by name (a registered command of the same name wins).
+    let mut lisp_matches: Vec<String> =
+        lisp.iter().map(|n| n.to_ascii_lowercase()).filter(|n| n.starts_with(&p) && cadcraft_engine::cmd::find_command(n).is_none()).collect();
+    lisp_matches.sort_by(|a, b| (a.len(), a).cmp(&(b.len(), b)));
+    lisp_matches.dedup();
+    for n in lisp_matches {
+        let id = n.to_ascii_uppercase();
+        let at = if n == p { 0 } else { out.len() };
+        out.insert(at, Suggestion { display: id.clone(), id, label: LISP_LABEL });
+    }
+
+    // 4. Command alias prefix matches (for commands not yet added).
     let mut alias_matches: Vec<(&'static str, &'static cadcraft_engine::CommandSpec)> = Vec::new();
     for c in cadcraft_engine::command_specs() {
         if c.id.contains('.') || seen_ids.contains(c.id) {
@@ -198,7 +239,8 @@ impl CmdLine {
     /// The options menu row under `at` (screen), if the menu is open.
     pub fn option_at(&self, at: Pos2) -> Option<String> {
         self.options.as_ref()?;
-        self.option_rows.iter().find(|(r, _)| r.contains(at)).map(|(_, k)| k.clone())
+        // The scroll bar's entry has no keyword: it only keeps the pointer off the drawing.
+        self.option_rows.iter().find(|(r, k)| !k.is_empty() && r.contains(at)).map(|(_, k)| k.clone())
     }
 }
 
@@ -282,6 +324,18 @@ fn enable_ime(app: &mut CadApp, ctx: &egui::Context) {
     });
 }
 
+/// Whether the running prompt collects text (TEXT's "Enter text"), not a number or a point.
+fn collects_text(app: &CadApp) -> bool {
+    app.session.current_prompt().is_some_and(|p| p.accept.text && !p.accept.point && !p.accept.number)
+}
+
+/// Whether the keypad's comma is a decimal point here: at a prompt that reads only numbers or
+/// points, or with no prompt running. A prompt that takes any text keeps the comma, since there it
+/// separates list entries (`-LAYER` names, `-ATTEDIT` colours as `255,128,0`).
+fn keypad_types_point(app: &CadApp) -> bool {
+    !app.session.current_prompt().is_some_and(|p| p.accept.text)
+}
+
 /// Handle keyboard input destined for the command line (when no text field has focus).
 pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
     if ctx.egui_wants_keyboard_input() {
@@ -293,7 +347,7 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
     let selection = app.session.selection();
     app.cmd.watch_selection(&selection);
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
-    let text_prompt = app.session.current_prompt().is_some_and(|p| p.accept.text && !p.accept.point && !p.accept.number);
+    let text_prompt = collects_text(app);
     if text_prompt {
         enable_ime(app, ctx);
     } else {
@@ -302,7 +356,12 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
         app.cmd.ime_on = false;
     }
     options_still_fit(app);
-    for ev in events {
+    // Numbers and points: the keypad's decimal key is a decimal point, a prompt taking text keeps its comma.
+    let mut keypad = crate::NumpadDecimal::default();
+    for mut ev in events {
+        // Asked per event: an Enter earlier in the same batch can move on to a text prompt.
+        let numeric = keypad_types_point(app);
+        keypad.step(&mut ev, numeric);
         // The options menu takes the arrows, Enter and Escape; typing closes it.
         if app.cmd.options.is_some() {
             let space = matches!(&ev, egui::Event::Text(t) if t == " ") && !text_prompt;
@@ -337,7 +396,11 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
         match ev {
             egui::Event::Text(t) => {
                 if t == "\t" {
-                    tab(app);
+                    // Tab changes the justification or the insertion point of what is being placed; Shift+Tab (and Tab where there is nothing to change) go round the snaps.
+                    let shift = ctx.input(|i| i.modifiers.shift);
+                    if shift || !app.cmd.buffer.is_empty() || !app.session.cycle_alignment() {
+                        tab(app);
+                    }
                 } else if t == " " && !text_prompt {
                     submit(app);
                 } else {
@@ -358,11 +421,7 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
             egui::Event::Ime(_) => {}
             egui::Event::Key { key, pressed: true, repeat, modifiers, .. } => match key {
                 Key::Enter => submit(app),
-                Key::Escape => {
-                    app.cmd.buffer.clear();
-                    app.cmd.preedit.clear();
-                    app.session.cancel();
-                }
+                Key::Escape => escape(app),
                 Key::Backspace => {
                     let press = KeyPress { repeat, plain: !(modifiers.alt || modifiers.ctrl || modifiers.command) };
                     let erase = backspace_erases(
@@ -379,13 +438,11 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                         app.cmd.buffer.pop();
                     }
                 }
-                Key::ArrowUp if !modifiers.any() => {
-                    if !app.cmd.history.is_empty() {
-                        let n = app.cmd.history.len();
-                        let pos = app.cmd.history_pos.map(|p| p.saturating_sub(1)).unwrap_or(n - 1);
-                        app.cmd.history_pos = Some(pos);
-                        app.cmd.buffer = app.cmd.history.get(pos).cloned().unwrap_or_default();
-                    }
+                Key::ArrowUp if !modifiers.any() && !app.cmd.history.is_empty() => {
+                    let n = app.cmd.history.len();
+                    let pos = app.cmd.history_pos.map(|p| p.saturating_sub(1)).unwrap_or(n - 1);
+                    app.cmd.history_pos = Some(pos);
+                    app.cmd.buffer = app.cmd.history.get(pos).cloned().unwrap_or_default();
                 }
                 Key::ArrowDown if !modifiers.any() => {
                     if !options_key(app, 1)
@@ -401,7 +458,11 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                         }
                     }
                 }
-                Key::Tab => tab(app),
+                Key::Tab => {
+                    if modifiers.shift || !app.cmd.buffer.is_empty() || !app.session.cycle_alignment() {
+                        tab(app);
+                    }
+                }
                 Key::Delete if app.cmd.buffer.is_empty() && !app.session.prompting() => {
                     let _ = app.run("erase.selection", serde_json::json!({}));
                 }
@@ -411,6 +472,14 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
         }
         app.cmd.note_typing();
     }
+}
+
+/// What Escape does, and the right-click or menu "Cancel" that stand for it: what was typed so far
+/// goes, and so does the running command.
+pub fn escape(app: &mut CadApp) {
+    app.cmd.buffer.clear();
+    app.cmd.preedit.clear();
+    app.session.cancel();
 }
 
 pub fn submit(app: &mut CadApp) {
@@ -445,7 +514,13 @@ pub fn submit(app: &mut CadApp) {
         }
         return;
     }
-    app.cmdline(&text);
+    // OPEN with a file name reads it in the background, as File ▸ Open does (no frozen window).
+    if !app.session.prompting() && app.open_typed(&text) {
+        return;
+    }
+    // A partly typed command name runs the highlighted (first) AutoComplete suggestion.
+    let completion = if app.session.prompting() { None } else { suggest(app, text.trim()).into_iter().next() };
+    app.cmdline_or(&text, completion.map(|s| s.id.to_ascii_lowercase()).as_deref());
 }
 
 fn visible_lines(app: &CadApp, canvas: Rect, bar: Rect) -> usize {
@@ -469,7 +544,13 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
         let hr = Rect::from_min_size(pos2(bar.left(), bar.top() - lh * lines.len() as f32 - 4.0), vec2(w, lh * lines.len() as f32 + 2.0));
         p.rect_filled(hr, 3.0, t.cmd_history);
         for (i, l) in lines.iter().enumerate() {
-            p.text(pos2(hr.left() + 8.0, hr.top() + 1.0 + lh * i as f32), egui::Align2::LEFT_TOP, l, crate::theme::small(), t.text_dim);
+            p.text(
+                pos2(hr.left() + 8.0, hr.top() + 1.0 + lh * i as f32),
+                egui::Align2::LEFT_TOP,
+                crate::i18n::echo(l),
+                crate::theme::small(),
+                t.text_dim,
+            );
         }
     }
     p.rect_filled(bar, 3.0, t.cmd_bg);
@@ -488,13 +569,18 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
             p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text_faint);
             x += gw;
             // A LISP `get…` prompt shows as the routine wrote it (no keywords, default or colon added).
-            let message = if pr.raw { pr.display() } else { crate::i18n::t(&pr.message).to_string() };
+            let message = if pr.raw { pr.display() } else { crate::i18n::prompt(pr).into_owned() };
             let g = p.layout_no_wrap(message, font.clone(), t.text);
             let gw = g.size().x;
             p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
             x += gw;
             if !pr.raw && !pr.keywords.is_empty() {
-                let g = p.layout_no_wrap(if pr.message.is_empty() { " [".into() } else { crate::tl!(" or [").into() }, font.clone(), t.text);
+                // As the engine's prompt text says it; only " or [" has words to translate.
+                let lead = match pr.keyword_lead() {
+                    " or [" => crate::tl!(" or ["),
+                    lead => lead,
+                };
+                let g = p.layout_no_wrap(lead.into(), font.clone(), t.text);
                 let gw = g.size().x;
                 p.galley(pos2(x, bar.center().y - g.size().y / 2.0), g, t.text);
                 x += gw;
@@ -580,7 +666,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
     );
     // AutoComplete list.
     if !app.session.prompting() {
-        let sug = suggestions(&app.cmd.buffer);
+        let sug = suggest(app, &app.cmd.buffer);
         if !sug.is_empty() {
             let rh = 20.0;
             let lr = Rect::from_min_size(
@@ -642,7 +728,7 @@ fn zones(app: &CadApp, canvas: Rect, bar: Rect) -> Zones {
     let grip = Rect::from_min_max(pos2(bar.left(), top - 3.0), pos2(bar.right(), top + 3.0));
     let mut all = bar.union(grip);
     if !app.session.prompting() {
-        let k = suggestions(&app.cmd.buffer).len();
+        let k = suggest(app, &app.cmd.buffer).len();
         if k > 0 {
             let above = if n == 0 { 0.0 } else { LINE_H * n as f32 + 6.0 };
             all = all.union(Rect::from_min_size(pos2(bar.left(), bar.top() - 6.0 - 20.0 * k as f32 - above), vec2(bar.width(), 1.0)));
@@ -708,7 +794,7 @@ fn history_window(app: &CadApp, ui: &mut egui::Ui, r: Rect) {
             for l in log.get(rows).into_iter().flatten() {
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_H), Sense::hover());
                 let p = ui.painter().with_clip_rect(row.intersect(ui.clip_rect()));
-                p.text(pos2(row.left(), row.center().y), egui::Align2::LEFT_CENTER, l, crate::theme::small(), t.text_dim);
+                p.text(pos2(row.left(), row.center().y), egui::Align2::LEFT_CENTER, crate::i18n::echo(l), crate::theme::small(), t.text_dim);
             }
         },
     );
@@ -752,14 +838,64 @@ mod tests {
         frame(app, ctx, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() }]);
     }
 
+    /// A Greek-layout prefix completes like its Latin keys; a prefix in another script is matched
+    /// as it is.
+    #[test]
+    fn autocomplete_reads_a_greek_layout_prefix_as_its_latin_keys() {
+        // ΛΙΝ is the keys L-I-N on the Greek layout: it completes like the Latin prefix does.
+        let latin: Vec<String> = suggestions("lin", &[], &|_| false).into_iter().map(|s| s.id).collect();
+        assert!(latin.iter().any(|id| id == "LINE"), "{latin:?}");
+        let greek: Vec<String> = suggestions("ΛΙΝ", &[], &|_| false).into_iter().map(|s| s.id).collect();
+        assert_eq!(greek, latin);
+        // A prefix that is not Greek-layout typing is matched as it is.
+        assert!(suggestions("ЖЖЖ", &[], &|_| false).is_empty());
+    }
+
+    /// A Greek word the user made an alias is offered as that alias's command, which is what Enter
+    /// runs.
+    #[test]
+    fn autocomplete_offers_the_greek_alias_the_user_defined_that_enter_would_run() {
+        // Enter runs a word that is an alias as typed, so AutoComplete must not read it as Latin keys first:
+        // Ξ is the J key (JOIN's alias), but the user made Ξ an alias of QSAVE. The alias store is
+        // process-wide and the alias dialog's tests clear it, so this test takes its turn with them.
+        let _alone = crate::aliasdlg::lock_alias_store();
+        let mut session = Session::empty();
+        session.execute("aliasedit", &serde_json::json!({ "set": { "Ξ": "qsave" } })).unwrap();
+        let first = suggestions("Ξ", &[], &|_| false).into_iter().next().map(|s| s.id);
+        session.execute("aliasedit", &serde_json::json!({ "remove": ["Ξ"] })).unwrap();
+        assert_eq!(first.as_deref(), Some("QSAVE"));
+    }
+
+    /// A Greek word the drawing's LISP defines as a command is not completed to the Latin name of
+    /// its keys.
+    #[test]
+    fn autocomplete_leaves_a_greek_word_the_drawings_lisp_defines_as_typed() {
+        // ΛΙΝΕ is the keys of LINE, but the drawing defines a command of that Greek name: Enter runs that
+        // command, so Tab must not replace the word with LINE.
+        let mut session = Session::new();
+        session.cmdline("(defun c:ΛΙΝΕ () (princ))").unwrap();
+        for word in ["ΛΙΝΕ", "λινε", "λίνε"] {
+            assert!(suggestions_in(&session, word).is_empty(), "{word}: {:?}", suggestions_in(&session, word));
+        }
+        // Another word of the same keys is still read as Latin: Enter would start LINE for it too.
+        assert!(suggestions_in(&session, "ΛΙΝ").iter().any(|s| s.id == "LINE"));
+        // Without the definition ΛΙΝΕ completes as LINE.
+        let plain = Session::new();
+        assert!(suggestions_in(&plain, "ΛΙΝΕ").iter().any(|s| s.id == "LINE"));
+    }
+
     #[test]
     fn ime_preedit_is_shown_and_its_commit_is_inserted_once() {
         use cadcraft_engine::geom::Vec2;
+        // TEXT's own text prompt: the command line collects it (TEXTEDIT on a TEXT edits it in
+        // place instead, #842, with the IME going into that box).
         let mut app = CadApp::new(Session::new(), crate::Services::default());
-        app.run("text", serde_json::json!({"at": [0, 0], "text": "HELLO", "height": 2.5})).unwrap();
-        app.start("textedit");
-        app.session.input(Input::Point(Vec2::new(1.0, 1.0))).unwrap();
-        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Enter new text"));
+        app.start("text");
+        app.session.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+        app.session.input(Input::Text("2.5".into())).unwrap();
+        app.session.input(Input::Enter).unwrap();
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Enter text"));
+        assert!(app.session.text_editor().is_none(), "no in-place editor at this prompt");
         let ctx = egui::Context::default();
         let out = frame(&mut app, &ctx, Vec::new());
         // The IME is enabled for the command line while it is collecting text.
@@ -779,9 +915,41 @@ mod tests {
             _ => String::new(),
         });
         assert_eq!(text.as_deref(), Some("中文"));
-        // Back to selecting objects: the next frame lets the IME go, so it can't swallow ASCII typing.
+        // An empty line ends TEXT.
+        frame(&mut app, &ctx, vec![enter(true), enter(false)]);
+        assert!(app.session.running.is_none());
+        // No text asked for: the next frame lets the IME go, so it can't swallow ASCII typing.
         let out = frame(&mut app, &ctx, Vec::new());
         assert!(out.platform_output.ime.is_none());
+    }
+
+    #[test]
+    fn the_keypad_comma_follows_the_prompt_in_force_when_it_is_typed() {
+        use cadcraft_engine::geom::Vec2;
+        let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let keypad = Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let ctx = egui::Context::default();
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.start("text");
+        app.session.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Specify height"));
+        // One batch: Enter takes the default height, Enter the default rotation, then the keypad's
+        // comma arrives at "Enter text" and stays a comma.
+        frame(&mut app, &ctx, vec![enter(true), enter(false), enter(true), enter(false), keypad, Event::Text(",".into())]);
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Enter text"));
+        assert_eq!(app.cmd.buffer, ",");
+    }
+
+    #[test]
+    fn a_prompt_that_takes_names_keeps_the_keypad_comma() {
+        let keypad = Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let ctx = egui::Context::default();
+        let mut app = CadApp::new(Session::new(), crate::Services::default());
+        app.start("-layer");
+        app.session.input(Input::Keyword("New".into())).unwrap();
+        assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Enter name list for new layer(s)"));
+        frame(&mut app, &ctx, vec![Event::Text("A".into()), keypad, Event::Text(",".into()), Event::Text("B".into())]);
+        assert_eq!(app.cmd.buffer, "A,B");
     }
 
     #[test]
@@ -885,7 +1053,7 @@ mod autocomplete_tests {
 
     #[test]
     fn exact_alias_is_first_suggestion_with_alias_display() {
-        let rec = suggestions("rec");
+        let rec = suggestions("rec", &[], &|_| false);
         assert!(!rec.is_empty());
         assert_eq!(rec[0].id, "RECTANG");
         assert_eq!(rec[0].display, "REC (RECTANG)");
@@ -895,28 +1063,47 @@ mod autocomplete_tests {
         assert_eq!(rec[1].id, "RECOVER");
         assert_eq!(rec[1].display, "RECOVER");
 
-        let l = suggestions("l");
+        let l = suggestions("l", &[], &|_| false);
         assert_eq!(l[0].id, "LINE");
         assert_eq!(l[0].display, "L (LINE)");
 
-        let c = suggestions("c");
+        let c = suggestions("c", &[], &|_| false);
         assert_eq!(c[0].id, "CIRCLE");
         assert_eq!(c[0].display, "C (CIRCLE)");
 
-        let co = suggestions("co");
+        let co = suggestions("co", &[], &|_| false);
         assert_eq!(co[0].id, "COPY");
         assert_eq!(co[0].display, "CO (COPY)");
     }
 
     #[test]
     fn prefix_without_alias_shows_command_id() {
-        let rect = suggestions("rect");
+        let rect = suggestions("rect", &[], &|_| false);
         assert_eq!(rect[0].id, "RECTANG");
         assert_eq!(rect[0].display, "RECTANG");
 
-        let line = suggestions("line");
+        let line = suggestions("line", &[], &|_| false);
         assert_eq!(line[0].id, "LINE");
         assert_eq!(line[0].display, "LINE");
+    }
+
+    #[test]
+    fn lisp_commands_are_suggested_after_registered_ones() {
+        let lisp = ["PIDLINEA".to_string(), "PIDINST".to_string(), "LINE".to_string(), "PP".to_string()];
+        let pid = suggestions("pid", &lisp, &|_| false);
+        assert_eq!(pid.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["PIDINST", "PIDLINEA"]);
+        assert!(pid.iter().all(|s| s.label == LISP_LABEL && s.display == s.id));
+        // A registered command of the same name is listed once, as the registered command.
+        let line = suggestions("line", &lisp, &|_| false);
+        assert_eq!(line.iter().filter(|s| s.id == "LINE").count(), 1);
+        assert_ne!(line[0].label, LISP_LABEL);
+        // Typed in any case; nothing without a prefix.
+        assert_eq!(suggestions("PidI", &lisp, &|_| false).first().map(|s| s.id.as_str()), Some("PIDINST"));
+        assert!(suggestions("", &lisp, &|_| false).is_empty());
+        // The whole name goes first, ahead of the registered commands it is a prefix of.
+        let lin = suggestions("lin", &["LIN".to_string()], &|_| false);
+        assert_eq!((lin[0].id.as_str(), lin[0].label), ("LIN", LISP_LABEL));
+        assert_eq!(lin[1].id, "LINE");
     }
 
     #[test]
@@ -925,5 +1112,40 @@ mod autocomplete_tests {
         app.cmd.buffer = "rec".to_string();
         tab(&mut app);
         assert_eq!(app.cmd.buffer, "RECTANG");
+    }
+
+    fn app() -> CadApp {
+        let mut app = CadApp::new(cadcraft_engine::Session::empty(), crate::Services::default());
+        app.start("ui.sample");
+        app
+    }
+
+    #[test]
+    fn enter_on_a_partial_name_runs_the_highlighted_suggestion() {
+        let mut app = app();
+        app.cmd.buffer = "RECT".to_string();
+        submit(&mut app);
+        assert_eq!(app.session.running.as_ref().map(|r| r.id.as_str()), Some("rectang"));
+        assert!(!app.session.log.iter().any(|l| l.contains("unknown command")), "{:?}", app.session.log);
+    }
+
+    #[test]
+    fn enter_keeps_exact_names_and_reports_names_nothing_matches() {
+        let mut app = app();
+        // An exact alias is not replaced by a longer suggestion.
+        app.cmd.buffer = "l".to_string();
+        submit(&mut app);
+        assert_eq!(app.session.running.as_ref().map(|r| r.id.as_str()), Some("line"));
+        app.session.cancel();
+        // A system variable name still acts as SETVAR.
+        app.cmd.buffer = "orthomode".to_string();
+        submit(&mut app);
+        assert_eq!(app.session.running.as_ref().map(|r| r.id.as_str()), Some("setvar"));
+        app.session.cancel();
+        // No suggestion: still an unknown command.
+        app.cmd.buffer = "zzqx".to_string();
+        submit(&mut app);
+        assert!(app.session.running.is_none());
+        assert!(app.session.log.iter().any(|l| l.contains("unknown command")), "{:?}", app.session.log);
     }
 }

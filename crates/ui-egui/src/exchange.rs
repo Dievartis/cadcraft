@@ -1,5 +1,5 @@
-//! EXPORT, IMPORT, PUBLISH and PREVIEW from a menu, the tool bar or the command line: the first
-//! three ask for a file, PREVIEW shows the plot in a window. Calls with parameters (scripts, the
+//! EXPORT, IMPORT, PDFATTACH, PUBLISH and PREVIEW from a menu, the tool bar or the command line:
+//! the first four ask for a file, PREVIEW shows the plot in a window. Calls with parameters (scripts, the
 //! control channel, MCP) never get here and never open a dialog: they run the engine commands.
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -7,10 +7,21 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use egui::TextureHandle;
 use serde_json::{Value, json};
 
-use crate::CadApp;
+use crate::{CadApp, Pick};
 
 /// Bumped each time PREVIEW is started, so the window renders the drawing as it is now.
 static PREVIEW_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a typed or menu-invoked `id` is handled here. DXFIN and DXFOUT ask with a file dialog
+/// only while FILEDIA is 1 and there is one; otherwise they ask for the file name at the command
+/// line, as AutoCAD does with FILEDIA 0 (the engine's prompt).
+pub fn wants_dialog(app: &CadApp, id: &str) -> bool {
+    match id {
+        "dxfin" => app.session.settings.filedia && app.services.pick_open.is_some(),
+        "dxfout" => app.session.settings.filedia && app.services.pick_save.is_some(),
+        _ => true,
+    }
+}
 
 /// Handle a typed or menu-invoked file exchange command (`id` may be an alias).
 pub fn route(app: &mut CadApp, id: &str) -> Result<Value, String> {
@@ -23,27 +34,51 @@ pub fn route(app: &mut CadApp, id: &str) -> Result<Value, String> {
             app.ui.dialog = Some("preview".into());
             Ok(Value::Null)
         }
-        "import" | "imp" => {
-            let Some(pick) = app.services.pick_open.as_ref() else { return no_picker(app, "IMPORT", r#"import {"path": "parts.dxf"}"#) };
-            match pick() {
-                Some(path) => app.run("import", json!({ "path": path })),
-                None => Ok(Value::Null),
-            }
+        "import" | "imp" | "dxfin" => {
+            let command = if id == "dxfin" { "dxfin" } else { "import" };
+            app.pick_then(Pick::Open, move |app, path| app.run(command, json!({ "path": path })))
+                .unwrap_or_else(|| no_picker(app, "IMPORT", r#"import {"path": "parts.dxf"}"#))
         }
-        "publish" => {
-            let Some(pick) = app.services.pick_save.as_ref() else { return no_picker(app, "PUBLISH", "publish {}") };
-            match pick(&format!("{stem}.pdf")) {
-                Some(path) => app.run("publish", json!({ "path": path })),
-                None => Ok(Value::Null),
-            }
-        }
-        _ => {
-            let Some(pick) = app.services.pick_save.as_ref() else { return no_picker(app, "EXPORT", r#"export {"format": "svg"}"#) };
-            match pick(&format!("{stem}.svg")) {
-                Some(path) => app.run("export", json!({ "path": path })),
-                None => Ok(Value::Null),
-            }
-        }
+        "dxfout" => app
+            .pick_then(Pick::Save(format!("{stem}.dxf")), |app, path| {
+                // DXFOUT adds .dxf to a name without it. A dialog that doesn't add it (GTK) asked
+                // about replacing the name as typed, not that file: never replace it unasked.
+                let is_dxf = std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dxf"));
+                if !is_dxf && std::path::Path::new(&format!("{path}.dxf")).exists() {
+                    let msg = format!("DXFOUT: {path}.dxf already exists; choose it in the dialog to replace it");
+                    app.session.echo(msg.clone());
+                    return Err(msg);
+                }
+                app.run("dxfout", json!({ "path": path }))
+            })
+            .unwrap_or_else(|| no_picker(app, "DXFOUT", r#"dxfout {"path": "plan.dxf"}"#)),
+        // The file chosen, the PDF Underlay dialog shows its pages and the placement.
+        "pdfattach" => app
+            .pick_then(Pick::Pdf, |app, path| {
+                app.ui.dialog = Some(format!("pdfattach:{path}"));
+                Ok(Value::Null)
+            })
+            .unwrap_or_else(|| no_picker(app, "PDFATTACH", r#"pdfattach {"path": "plan.pdf"}"#)),
+        "publish" => app
+            .pick_then(Pick::Save(format!("{stem}.pdf")), |app, path| app.run("publish", json!({ "path": path })))
+            .unwrap_or_else(|| no_picker(app, "PUBLISH", "publish {}")),
+        _ => app
+            .pick_then(Pick::Save(format!("{stem}.svg")), |app, path| {
+                let params = export_params(&app.ui, &path);
+                app.run("export", params)
+            })
+            .unwrap_or_else(|| no_picker(app, "EXPORT", r#"export {"format": "svg"}"#)),
+    }
+}
+
+/// EXPORT parameters for a path picked in the Export dialog: a DXF or DWG file is written in the
+/// version chosen under File ▸ Default Save Format (#3213), whatever version the drawing was read
+/// in; other formats have no version.
+fn export_params(ui: &crate::UiState, path: &str) -> Value {
+    let drawing_file = matches!(cadcraft_doc::Format::from_path(path), Some(cadcraft_doc::Format::Dxf | cadcraft_doc::Format::Dwg));
+    match crate::SaveVersion::parse(&ui.save_version) {
+        Some(v) if drawing_file => json!({ "path": path, "version": v.year() }),
+        _ => json!({ "path": path }),
     }
 }
 
@@ -68,7 +103,7 @@ struct FromPlot {
 
 const FROM_PLOT: &str = "cc_plot_preview_from_plot";
 
-/// Show the Plot dialog's settings as they plot (PLOT with `params`, a PNG); Print... and Close
+/// Show the Plot dialog's settings as they plot (PLOT with `params`, a PNG); Plot... and Close
 /// return to the dialog.
 pub(crate) fn preview_plot(app: &mut CadApp, ctx: &egui::Context, params: Value, info: String) {
     PREVIEW_GEN.fetch_add(1, Ordering::Relaxed);
@@ -82,21 +117,26 @@ fn render(app: &mut CadApp, ctx: &egui::Context) -> Result<(TextureHandle, Strin
     if let Some(f) = ctx.data(|d| d.get_temp::<FromPlot>(egui::Id::unique(FROM_PLOT))) {
         let r = app.session.execute("plot", &f.params).map_err(|e| e.to_string())?;
         let png = r["data"].as_str().and_then(cadcraft_engine::cmd::file::base64_decode).ok_or("the preview has no image")?;
-        let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(|e| e.to_string())?.to_rgba8();
-        let size = [img.width() as usize, img.height() as usize];
-        let tex = ctx.load_texture("plot-preview", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR);
+        let tex = preview_texture(ctx, &png)?;
         return Ok((tex, f.info));
     }
     let r = app.session.execute("preview", &json!({ "width": 1600 })).map_err(|e| e.to_string())?;
     let png = r["data"].as_str().and_then(cadcraft_engine::cmd::file::base64_decode).ok_or("the preview has no image")?;
-    let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(|e| e.to_string())?.to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    let tex = ctx.load_texture("plot-preview", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR);
+    let tex = preview_texture(ctx, &png)?;
     let mut info = format!("{} · {}", r["layout"].as_str().unwrap_or(""), r["paper"].as_str().unwrap_or(""));
     if r["landscape"].as_bool() == Some(true) {
         info.push_str(" · landscape");
     }
     Ok((tex, info))
+}
+
+fn preview_texture(ctx: &egui::Context, png: &[u8]) -> Result<TextureHandle, String> {
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("the preview is not a PNG".into());
+    }
+    let img = cadcraft_io::raster::decode(png).map_err(|e| e.to_string())?;
+    let size = [img.width() as usize, img.height() as usize];
+    Ok(ctx.load_texture("plot-preview", egui::ColorImage::from_rgba_unmultiplied(size, img.rgba()), egui::TextureOptions::LINEAR))
 }
 
 /// The Plot Preview window: the sheet as it plots, with Print and Close.
@@ -112,8 +152,8 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             p
         }
     };
-    let (mut close, mut print) = (false, false);
-    egui::Window::new("Plot Preview").open(open).collapsible(false).resizable(false).show(ctx, |ui| {
+    let (mut close, mut plot) = (false, false);
+    egui::Window::new(crate::tl!("Plot Preview")).id(id).open(open).collapsible(false).resizable(false).show(ctx, |ui| {
         match &preview.shown {
             Ok((tex, info)) => {
                 ui.label(info);
@@ -127,14 +167,14 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            print = ui.button("Print...").clicked();
-            close = ui.button("Close").clicked();
+            plot = ui.button(crate::tl!("Plot...")).clicked();
+            close = ui.button(crate::tl!("Close")).clicked();
         });
     });
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
-    if close || print {
+    if close || plot {
         *open = false;
     }
     let from_plot = ctx.data(|d| d.get_temp::<FromPlot>(egui::Id::unique(FROM_PLOT))).is_some();
@@ -145,10 +185,10 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         });
     }
     if from_plot && !*open {
-        // Back to the Plot dialog with its settings; Print... plots them.
-        crate::managers::set_flag(ctx, crate::managers::PLOT_NOW, print);
+        // Back to the Plot dialog with its settings; Plot... plots them.
+        crate::managers::set_flag(ctx, crate::managers::PLOT_NOW, plot);
         app.ui.dialog = Some("plot".into());
-    } else if print {
+    } else if plot {
         app.start("plot");
     }
 }
@@ -161,12 +201,12 @@ mod tests {
     use cadcraft_engine::Session;
     use serde_json::json;
 
-    use crate::{CadApp, Services};
+    use crate::{CadApp, Pick, Services};
 
     /// An app whose file dialogs record what they were asked and cancel.
     fn app() -> (CadApp, Rc<RefCell<Vec<String>>>) {
         let asked = Rc::new(RefCell::new(Vec::new()));
-        let (a, b) = (asked.clone(), asked.clone());
+        let (a, b, c) = (asked.clone(), asked.clone(), asked.clone());
         let services = Services {
             pick_open: Some(Box::new(move || {
                 a.borrow_mut().push("open".into());
@@ -176,9 +216,23 @@ mod tests {
                 b.borrow_mut().push(name.to_string());
                 None
             })),
+            pick_pdf: Some(Box::new(move || {
+                c.borrow_mut().push("pdf".into());
+                None
+            })),
             ..Services::default()
         };
         (CadApp::new(Session::new(), services), asked)
+    }
+
+    #[test]
+    fn plot_preview_reads_shared_png_and_rejects_other_bytes() {
+        let ctx = egui::Context::default();
+        let mut png = Vec::new();
+        cadcraft_render::raster::write_rgba_png(&mut png, 1, 1, &[10, 20, 30, 255]).unwrap();
+        let texture = super::preview_texture(&ctx, &png).unwrap();
+        assert_eq!(texture.size(), [1, 1]);
+        assert!(super::preview_texture(&ctx, b"not a PNG").is_err());
     }
 
     #[test]
@@ -187,7 +241,8 @@ mod tests {
         app.start("export");
         app.cmdline("PUBLISH");
         app.start("imp");
-        assert_eq!(*asked.borrow(), ["Drawing1.svg", "Drawing1.pdf", "open"]);
+        app.cmdline("PDFATTACH");
+        assert_eq!(*asked.borrow(), ["Drawing1.svg", "Drawing1.pdf", "open", "pdf"]);
         assert!(app.ui.dialog.is_none());
         app.cmdline("pre");
         assert_eq!(app.ui.dialog.as_deref(), Some("preview"));
@@ -199,12 +254,204 @@ mod tests {
         let _ = app.run("export", json!({ "format": "svg" }));
         let _ = app.run("import", json!({}));
         let _ = app.run("publish", json!({ "layouts": [] }));
+        let _ = app.run("pdfattach", json!({}));
         let r = app.run("preview", json!({ "width": 64 })).unwrap();
         assert!(r["data"].is_string());
-        assert_eq!(asked.borrow().len(), 3, "JSON calls never open a file dialog");
+        assert_eq!(asked.borrow().len(), 4, "JSON calls never open a file dialog");
         assert!(app.ui.dialog.is_none(), "nor the preview window");
 
         let e = app.run("share", json!({})).unwrap_err();
         assert!(e.contains("not available yet"), "{e}");
+    }
+
+    type Done = Box<dyn FnOnce(Option<String>) + Send>;
+
+    /// An app whose host shows its dialogs without waiting (macOS, #1527): the dialogs asked
+    /// for, and the callback that answers the open one.
+    fn deferred_app() -> (CadApp, Rc<RefCell<Vec<Pick>>>, Rc<RefCell<Option<Done>>>) {
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let answer: Rc<RefCell<Option<Done>>> = Rc::default();
+        let (log, slot) = (asked.clone(), answer.clone());
+        let services = Services {
+            pick_open: Some(Box::new(|| None)),
+            pick_save: Some(Box::new(|_: &str| None)),
+            pick_lisp: Some(Box::new(|_: &str| None)),
+            pick_pdf: Some(Box::new(|| None)),
+            start_pick: Some(Box::new(move |pick, done| {
+                log.borrow_mut().push(pick);
+                *slot.borrow_mut() = Some(done);
+            })),
+            ..Services::default()
+        };
+        (CadApp::new(Session::new(), services), asked, answer)
+    }
+
+    #[test]
+    fn export_writes_drawing_files_in_the_default_save_version() {
+        // #3213: File ▸ Default Save Format ▸ 2000 makes Export write an R2000 DXF or DWG.
+        let ui = crate::UiState { save_version: "2000".into(), ..crate::UiState::default() };
+        assert_eq!(super::export_params(&ui, "/tmp/plan.dxf"), json!({ "path": "/tmp/plan.dxf", "version": "2000" }));
+        assert_eq!(super::export_params(&ui, "/tmp/plan.DWG"), json!({ "path": "/tmp/plan.DWG", "version": "2000" }));
+        // Images and PDF have no version.
+        assert_eq!(super::export_params(&ui, "/tmp/plan.svg"), json!({ "path": "/tmp/plan.svg" }));
+        assert_eq!(super::export_params(&ui, "/tmp/plan.pdf"), json!({ "path": "/tmp/plan.pdf" }));
+    }
+
+    fn status(app: &CadApp) -> &str {
+        app.status.as_ref().map(|(s, _)| s.as_str()).unwrap_or_default()
+    }
+
+    fn uid(app: &CadApp) -> u64 {
+        app.session.state().unwrap().uid
+    }
+
+    /// Where the host shows its dialogs without waiting (macOS, #1527), the command acts on the
+    /// path in a later frame, and no second dialog opens while one is up.
+    #[test]
+    fn a_deferred_dialog_acts_when_its_answer_arrives() {
+        let (mut app, asked, answer) = deferred_app();
+        let ctx = egui::Context::default();
+
+        // Cancelled: nothing happens, and the next command may ask again.
+        app.start("export");
+        assert_eq!(*asked.borrow(), [Pick::Save("Drawing1.svg".into())]);
+        answer.borrow_mut().take().unwrap()(None);
+        app.finish_pick(&ctx);
+        assert!(app.pending_pick.is_none());
+
+        app.start("imp");
+        app.finish_pick(&ctx);
+        assert!(app.pending_pick.is_some() && app.status.is_none(), "nothing runs before the answer");
+        // A second dialog is refused, and says so: in the status bar for a typed or menu
+        // command, and as an error for a programmatic call.
+        app.start("publish");
+        assert!(status(&app).contains("already open"), "{:?}", app.status);
+        let e = app.run("ui.open", json!(null)).unwrap_err();
+        assert!(e.contains("already open"), "{e}");
+        assert_eq!(asked.borrow().len(), 2, "no second dialog while one is open");
+        app.status = None;
+        let missing = std::env::temp_dir().join(format!("cadcraft-missing-{}.dxf", std::process::id()));
+        answer.borrow_mut().take().unwrap()(Some(missing.to_string_lossy().to_string()));
+        app.finish_pick(&ctx);
+        assert!(app.pending_pick.is_none());
+        assert!(app.status.is_some(), "IMPORT ran with the picked file and reported its error");
+    }
+
+    /// PDFATTACH's PDF picker is shown without waiting too (macOS, #1527): the PDF Underlay
+    /// dialog opens on the file once the answer arrives.
+    #[test]
+    fn pdfattach_waits_for_its_pdf_dialog() {
+        let (mut app, asked, answer) = deferred_app();
+        let ctx = egui::Context::default();
+        app.cmdline("PDFATTACH");
+        assert_eq!(*asked.borrow(), [Pick::Pdf]);
+        assert!(app.pending_pick.is_some() && app.ui.dialog.is_none(), "nothing opens before the answer");
+        answer.borrow_mut().take().unwrap()(Some("plan.pdf".into()));
+        app.finish_pick(&ctx);
+        assert_eq!(app.ui.dialog.as_deref(), Some("pdfattach:plan.pdf"));
+    }
+
+    /// A dialog's answer acts on the drawing that asked for it, even when another drawing was
+    /// made active before it arrived (a control-channel `document.switch` runs before the answer
+    /// in the same frame): Save As must not write the other drawing to the chosen file.
+    #[test]
+    fn a_deferred_dialog_acts_on_the_drawing_that_asked() {
+        let (mut app, _, answer) = deferred_app();
+        let ctx = egui::Context::default();
+        app.run("new", json!({})).unwrap();
+        app.run("document.switch", json!({ "index": 0 })).unwrap();
+        let first = uid(&app);
+        let acted_on = Rc::new(RefCell::new(None));
+        let seen = acted_on.clone();
+        let r = app.pick_then(Pick::Save("Drawing1.dxf".into()), move |app, path| {
+            *seen.borrow_mut() = Some((uid(app), path));
+            Ok(json!(null))
+        });
+        assert_eq!(r, Some(Ok(json!(null))));
+
+        app.run("document.switch", json!({ "index": 1 })).unwrap();
+        assert_ne!(uid(&app), first);
+        answer.borrow_mut().take().unwrap()(Some("a.dxf".into()));
+        app.finish_pick(&ctx);
+        assert_eq!(*acted_on.borrow(), Some((first, "a.dxf".to_string())));
+        assert_eq!(app.session.active, 0, "the drawing that asked is shown again");
+    }
+
+    /// The drawing that asked was closed before the answer: nothing is done, and the status bar
+    /// says so. A dialog that opens a drawing (OPEN, NEW from a template) still acts.
+    #[test]
+    fn a_deferred_dialog_for_a_closed_drawing_does_nothing() {
+        let (mut app, _, answer) = deferred_app();
+        let ctx = egui::Context::default();
+        app.run("new", json!({})).unwrap();
+        let ran = Rc::new(RefCell::new(0));
+        let r1 = ran.clone();
+        let _ = app.pick_then(Pick::Save("Drawing2.svg".into()), move |_, _| {
+            *r1.borrow_mut() += 1;
+            Ok(json!(null))
+        });
+        app.run("close", json!({ "index": 1 })).unwrap();
+        answer.borrow_mut().take().unwrap()(Some("b.svg".into()));
+        app.finish_pick(&ctx);
+        assert_eq!(*ran.borrow(), 0, "the closed drawing's export did not run on another drawing");
+        assert!(app.pending_pick.is_none());
+        assert!(app.status.as_ref().is_some_and(|(s, _)| s.contains("closed") && s.contains("b.svg")), "{:?}", app.status);
+
+        app.run("new", json!({})).unwrap();
+        let r2 = ran.clone();
+        let _ = app.pick_then_open(Pick::Open, move |_, _| {
+            *r2.borrow_mut() += 1;
+            Ok(json!(null))
+        });
+        app.run("close", json!({ "index": 1 })).unwrap();
+        answer.borrow_mut().take().unwrap()(Some("c.dxf".into()));
+        app.finish_pick(&ctx);
+        assert_eq!(*ran.borrow(), 1, "OPEN goes on whichever drawing closed meanwhile");
+    }
+
+    /// The host dropped the answer (its dialog thread could not start): the status bar says
+    /// the dialog could not be shown, unlike a cancelled dialog, and the next one may open.
+    #[test]
+    fn a_dialog_that_never_answers_is_reported() {
+        let services =
+            Services { pick_save: Some(Box::new(|_: &str| None)), start_pick: Some(Box::new(|_, done| drop(done))), ..Services::default() };
+        let mut app = CadApp::new(Session::new(), services);
+        app.start("export");
+        app.finish_pick(&egui::Context::default());
+        assert!(app.pending_pick.is_none());
+        assert!(status(&app).contains("could not be shown"), "{:?}", app.status);
+    }
+
+    /// With no drawing open, a dialog bound to the active drawing is not shown: its answer could
+    /// otherwise save or export a drawing opened while it was up.
+    #[test]
+    fn a_bound_dialog_needs_an_open_drawing() {
+        let (mut app, asked, _) = deferred_app();
+        app.run("close", json!({ "index": 0 })).unwrap();
+        assert!(app.session.state().is_err());
+        app.start("ui.saveas");
+        let r = app.run("ui.saveas", json!(null));
+        assert!(asked.borrow().is_empty(), "no dialog");
+        assert!(app.pending_pick.is_none());
+        assert!(r.is_err() && app.status.is_some(), "{r:?} {:?}", app.status);
+        // OPEN needs no drawing.
+        app.start("ui.open");
+        assert_eq!(*asked.borrow(), [Pick::Open]);
+    }
+
+    /// A command started while APPLOAD's dialog was open (a control request, say) keeps
+    /// running; APPLOAD is refused and says to run it again.
+    #[test]
+    fn appload_does_not_cancel_a_command_started_meanwhile() {
+        let (mut app, asked, answer) = deferred_app();
+        let ctx = egui::Context::default();
+        app.start("appload");
+        assert!(matches!(asked.borrow().as_slice(), [Pick::Lisp(_)]));
+        app.start("line");
+        assert!(app.session.prompting());
+        answer.borrow_mut().take().unwrap()(Some("routine.lsp".into()));
+        app.finish_pick(&ctx);
+        assert_eq!(app.session.running.as_ref().map(|r| r.id.as_str()), Some("line"), "LINE was not cancelled");
+        assert!(status(&app).starts_with("APPLOAD: another command started"), "{:?}", app.status);
     }
 }

@@ -11,6 +11,8 @@ pub(super) fn attrib_props(t: &T, insert_layer: &str) -> AttribProps {
         color: (t.i(62).is_some() || t.i(420).is_some()).then_some(c.color),
         linetype: t.s(6).filter(|l| !l.is_empty()),
         lineweight: t.i(370).is_some().then_some(c.lineweight),
+        // Kept only where it differs from the definition's (`attribs_follow_definitions`).
+        visible: Some(c.visible),
     }
 }
 
@@ -42,6 +44,10 @@ pub(super) fn multiline_attrib(embedded: Option<&[Tag]>, c: &Common) -> Option<M
 
 /// Multiline text from MTEXT groups (an MTEXT entity's, or a multiline attribute's embedded ones).
 pub(super) fn mtext_from(tags: &[Tag], c: &Common) -> MText {
+    // The MTEXT's own groups: an embedded object (group 101) reuses their codes (44 is its
+    // column width, not the line spacing factor).
+    let columns = mtext_dxf::read_columns(tags);
+    let tags = mtext_dxf::own(tags);
     let t = T(tags);
     // Contents: code 3 chunks followed by code 1.
     let mut contents = String::new();
@@ -50,7 +56,6 @@ pub(super) fn mtext_from(tags: &[Tag], c: &Common) -> MText {
     }
     contents.push_str(&t.s(1).unwrap_or_default());
     let contents = mtext_dxf::decode_contents(&contents);
-    let columns = mtext_dxf::read_columns(tags);
     // The direction comes from the MTEXT's own groups only: in an R2018+ embedded object
     // (group 101), 11 is the insertion point, not the X-axis direction (#667, as in #834).
     let own = T(mtext_dxf::before_columns(tags));
@@ -73,8 +78,10 @@ pub(super) fn mtext_from(tags: &[Tag], c: &Common) -> MText {
     MText {
         insert: t.p(10),
         height: t.fd(40, 0.2).max(1e-9),
+        // An MTEXT's width is one column's: with columns, the column width (48, or 44 of the
+        // embedded object) rather than 41, which ZWCAD and AutoCAD write as the total width.
         width: match &columns {
-            Some((_, w)) if t.fd(41, 0.0) <= 0.0 => *w,
+            Some((_, w)) if *w > 0.0 => *w,
             _ => t.fd(41, 0.0).max(0.0),
         },
         attach,
@@ -87,7 +94,9 @@ pub(super) fn mtext_from(tags: &[Tag], c: &Common) -> MText {
     }
 }
 
-pub(super) fn text_from(t: &T) -> Text {
+/// A TEXT, or with `attrib` an ATTRIB / ATTDEF (whose group 73 is the field length: their vertical
+/// justification is group 74).
+pub(super) fn text_from(t: &T, attrib: bool) -> Text {
     let h = match t.i(72).unwrap_or(0) {
         1 => HAlign::Center,
         2 => HAlign::Right,
@@ -96,7 +105,7 @@ pub(super) fn text_from(t: &T) -> Text {
         5 => HAlign::Fit,
         _ => HAlign::Left,
     };
-    let v = match t.i(73).or_else(|| t.i(74)).unwrap_or(0) {
+    let v = match t.i(if attrib { 74 } else { 73 }).unwrap_or(0) {
         1 => VAlign::Bottom,
         2 => VAlign::Middle,
         3 => VAlign::Top,
@@ -107,7 +116,7 @@ pub(super) fn text_from(t: &T) -> Text {
         insert: t.p(10),
         align_pt: if h == HAlign::Left && v == VAlign::Baseline { None } else { align },
         height: t.fd(40, 0.2).max(1e-9),
-        value: t.s(1).unwrap_or_default(),
+        value: mtext_dxf::decode_line(&t.s(1).unwrap_or_default()),
         rotation: t.fd(50, 0.0).to_radians(),
         width_factor: t.fd(41, 1.0),
         oblique: t.fd(51, 0.0).to_radians(),
@@ -158,7 +167,7 @@ pub(super) fn attdef(tags: &[Tag], c: &Common) -> Attrib {
     let (own, embedded) = split_embedded(tags);
     let multiline = multiline_attrib(embedded, c);
     let own = T(own);
-    let mut text = text_from(&own);
+    let mut text = text_from(&own, true);
     if let Some(m) = &multiline {
         text.value.clone_from(&m.read_as);
     }
@@ -167,7 +176,7 @@ pub(super) fn attdef(tags: &[Tag], c: &Common) -> Attrib {
         text,
         invisible: own.i(70).unwrap_or(0) & 1 != 0,
         constant: own.i(70).unwrap_or(0) & 2 != 0,
-        prompt: own.s(3).unwrap_or_default(),
+        prompt: mtext_dxf::decode_line(&own.s(3).unwrap_or_default()),
         props: Default::default(),
         multiline,
         modes: attrib_modes(own.0),

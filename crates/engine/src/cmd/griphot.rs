@@ -43,11 +43,14 @@ pub(crate) struct GripEdit {
     hot: Vec<(Handle, usize)>,
     /// Typed `GRIP`: still collecting grips ("Select grips").
     picking: bool,
-    /// What MOVE/ROTATE/SCALE/MIRROR transform: the hot grips' objects and the selection.
+    /// What MOVE/ROTATE/SCALE/MIRROR transform: the hot grips' objects and the objects of the
+    /// selection that the view being edited shows.
     targets: Vec<Handle>,
     base: Vec2,
     mode: GripMode,
     copy: bool,
+    /// The ducts, pipes or cables joined to a dragged end of one stay where they are (the Alone option): otherwise their end follows it.
+    alone: bool,
     ask: Ask,
     /// The drawing before each edit made in Copy mode (Undo).
     undo: Vec<Arc<Drawing>>,
@@ -69,7 +72,26 @@ fn positive(v: Option<f64>) -> Result<f64> {
     v.filter(|f| f.is_finite() && *f > 1e-12).ok_or_else(|| other("Requires a positive number."))
 }
 
+/// Whether the view being edited shows `h`. A hidden object (HIDEOBJECTS, an off or frozen layer,
+/// a layer frozen in the active MSPACE viewport) takes no part in a grip edit, even when Undo or
+/// a selection command put it back into the selection.
+fn shown(s: &Session, h: Handle) -> bool {
+    s.state().is_ok_and(|st| st.doc.entity(h).is_some_and(|e| st.shows(e)))
+}
+
 impl GripEdit {
+    /// Whether a hot grip is an end of a duct, a pipe or a cable (its grip 0 or 2).
+    fn stretches_a_duct_end(&self, s: &Session) -> bool {
+        s.doc().is_ok_and(|d| {
+            self.hot.iter().any(|(h, i)| {
+                matches!(i, 0 | 2)
+                    && d.entity(*h).is_some_and(|e| {
+                        cadcraft_doc::duct_of(e).is_some() || cadcraft_doc::pipe_of(e).is_some() || cadcraft_doc::cable_of(e).is_some()
+                    })
+            })
+        })
+    }
+
     fn new(s: &Session, hot: Vec<(Handle, usize)>) -> Result<Self> {
         let mut g = GripEdit {
             hot: Vec::new(),
@@ -78,6 +100,7 @@ impl GripEdit {
             base: Vec2::ZERO,
             mode: GripMode::Stretch,
             copy: false,
+            alone: false,
             ask: Ask::Mode,
             undo: Vec::new(),
         };
@@ -87,16 +110,22 @@ impl GripEdit {
         Ok(g)
     }
 
-    /// Make grip `index` of `h` hot (the first one becomes the base point).
+    /// Make grip `index` of `h` hot (the first one becomes the base point). The grip of an object
+    /// the view being edited does not show is left out, and so are the hidden objects of the
+    /// selection.
     fn add_hot(&mut self, s: &Session, (h, i): (Handle, usize)) -> Result<()> {
         if self.hot.contains(&(h, i)) || self.hot.len() >= MAX_HOT {
             return Ok(());
         }
         let p = s.grips_of(h)?.get(i).copied().ok_or_else(|| other("no such grip"))?;
+        // After the lookup: a missing object or grip stays the error it was.
+        if !shown(s, h) {
+            return Ok(());
+        }
         if self.hot.is_empty() {
             self.base = p;
             self.targets.push(h);
-            self.targets.extend(s.selection().into_iter().filter(|x| *x != h));
+            self.targets.extend(s.selection().into_iter().filter(|x| *x != h && shown(s, *x)));
         } else if !self.targets.contains(&h) {
             self.targets.push(h);
         }
@@ -107,14 +136,14 @@ impl GripEdit {
     /// The grips of the selected objects at `p` (typed `GRIP`): all objects with a grip there.
     fn grips_at(s: &Session, p: Vec2) -> Vec<(Handle, usize)> {
         let tol = (s.pixel_size() * (s.settings.gripsize + 3.0)).max(1e-9 * (1.0 + p.len()));
-        let Ok(d) = s.doc() else { return Vec::new() };
+        let Ok(st) = s.state() else { return Vec::new() };
         let mut out = Vec::new();
         for h in s.selection().into_iter().take(MAX_HOT) {
             if super::curves::is_locked(s, h) {
                 continue;
             }
-            let Some(e) = d.entity(h) else { continue };
-            let gs = e.kind.grips();
+            let Some(e) = st.doc.entity(h).filter(|e| st.shows(e)) else { continue };
+            let gs = st.doc.entity_grips(e);
             // The nearest grip of this object within the tolerance.
             let best = gs
                 .iter()
@@ -210,7 +239,7 @@ impl GripEdit {
     fn edit(&mut self, s: &mut Session, to: Vec2, m: Option<Mat3>) -> Result<Step> {
         let before = s.state()?.doc.clone();
         let changed = match (self.mode, m) {
-            (GripMode::Stretch, _) => !stretch_grips(s, &self.hot, &self.targets, to - self.base, self.copy)?.is_empty(),
+            (GripMode::Stretch, _) => !stretch_grips(s, &self.hot, &self.targets, to - self.base, self.copy, !self.alone)?.is_empty(),
             (_, Some(m)) => !transform_entities(s, &self.targets, &m, self.copy)?.is_empty(),
             (_, None) => return Err(other("Invalid point.")),
         };
@@ -235,6 +264,11 @@ impl GripEdit {
                 }
                 "Copy" => {
                     self.copy = true;
+                    Ok(Step::Continue)
+                }
+                "Alone" if self.mode == GripMode::Stretch && self.stretches_a_duct_end(s) => {
+                    self.alone = true;
+                    s.echo("The runs joined to the end stay where they are");
                     Ok(Step::Continue)
                 }
                 "Undo" => match self.undo.pop() {
@@ -352,14 +386,16 @@ impl Interactive for GripEdit {
             Ask::RefNew(_) if self.mode == GripMode::Rotate => Prompt::new("Specify new angle", Accept::POINT_OR_NUMBER).base(base),
             Ask::RefNew(_) => Prompt::new("Specify new length", Accept::POINT_OR_NUMBER).base(base),
             Ask::Action(a) => {
+                // The option's title and what it asks, as one message so it can be translated whole.
                 let (msg, accept) = match a {
-                    GripAction::AddVertex => ("Specify new vertex point", Accept::POINT),
-                    GripAction::ToArc => ("Specify a point on the arc", Accept::POINT),
-                    GripAction::Lengthen => ("Specify end point or length change", Accept::POINT_OR_NUMBER),
-                    GripAction::Radius => ("Specify radius", Accept::POINT_OR_NUMBER),
-                    GripAction::RemoveVertex | GripAction::ToLine => ("", Accept::POINT),
+                    GripAction::AddVertex => ("** ADD VERTEX ** Specify new vertex point", Accept::POINT),
+                    GripAction::ToArc => ("** CONVERT TO ARC ** Specify a point on the arc", Accept::POINT),
+                    GripAction::Lengthen => ("** LENGTHEN ** Specify end point or length change", Accept::POINT_OR_NUMBER),
+                    GripAction::Radius => ("** RADIUS ** Specify radius", Accept::POINT_OR_NUMBER),
+                    GripAction::RemoveVertex => ("** REMOVE VERTEX ** ", Accept::POINT),
+                    GripAction::ToLine => ("** CONVERT TO LINE ** ", Accept::POINT),
                 };
-                Prompt::new(format!("{} {msg}", a.title()), accept).kw(&["eXit"]).base(base)
+                Prompt::new(msg, accept).kw(&["eXit"]).base(base)
             }
             Ask::Mode => {
                 let (msg, accept, kw): (&str, Accept, &[&str]) = match self.mode {
@@ -374,6 +410,10 @@ impl Interactive for GripEdit {
                     GripMode::Mirror => ("** MIRROR ** Specify second point", Accept::POINT, &["Base point", "Copy", "Undo", "eXit"]),
                 };
                 let mut p = Prompt::new(msg, accept).kw(kw).base(base);
+                // The end of a duct being stretched: the ducts joined to it follow, unless Alone.
+                if self.mode == GripMode::Stretch && self.stretches_a_duct_end(s) {
+                    p.keywords.insert(2, "Alone".to_string());
+                }
                 // A single hot grip's multifunctional options (Add vertex, Lengthen…) before eXit.
                 let at = p.keywords.len().saturating_sub(1);
                 for (n, a) in self.actions(s).into_iter().enumerate() {
@@ -470,7 +510,9 @@ impl Interactive for GripEdit {
 impl Session {
     /// Make grips hot and start editing them (the UI's click on a grip; Shift+click collects
     /// several first). `hot` lists (object, grip index); the first is the base grip. The grip
-    /// modes and their options then run at the command line like any prompt.
+    /// modes and their options then run at the command line like any prompt. Grips of objects the
+    /// view being edited does not show are left out (the first grip left is the base grip), and it
+    /// is an error when none is left.
     pub fn start_grip_edit(&mut self, hot: &[(Handle, usize)]) -> Result<()> {
         if self.running.is_some() {
             self.cancel();
@@ -479,6 +521,9 @@ impl Session {
             return Err(other("no grip"));
         }
         let g = GripEdit::new(self, hot.to_vec())?;
+        if g.hot.is_empty() {
+            return Err(other("no grip"));
+        }
         let label = g.label();
         let machine = crate::guard::Guarded::wrap(Box::new(g));
         let st = self.state()?;

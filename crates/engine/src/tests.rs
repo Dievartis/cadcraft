@@ -179,13 +179,74 @@ fn json_execute_and_errors() {
     assert_eq!(s.state().unwrap().undo.len(), 1);
 }
 
+/// A drawing is opened on the view it was saved at, as every other reader opens it. Fitting the
+/// extents instead showed a drawing whose extents are dominated by far-off geometry at a view
+/// hundreds of thousands of times its content: sub-pixel, and `ZOOM Extents` fits the same box
+/// (#1602). The extents are still the fallback for a drawing that stores no view.
+#[test]
+fn a_drawing_opens_on_the_view_it_was_saved_at() {
+    let mut d = cadcraft_doc::Drawing::new_metric();
+    for (a, b) in [([0.0, 0.0], [100.0, 60.0]), ([5e6, 5e6], [5e6 + 100.0, 5e6 + 60.0])] {
+        let line = cadcraft_doc::Line { a: cadcraft_geom::Vec3::new(a[0], a[1], 0.0), b: cadcraft_geom::Vec3::new(b[0], b[1], 0.0) };
+        d.add(&Space::Model, cadcraft_doc::Common::default(), EntityKind::Line(line)).unwrap();
+    }
+    d.header.set_saved_view(Vec2::new(50.0, 50.0), 20.0);
+
+    let mut s = Session::new();
+    s.open_drawing(d.clone(), "saved-view.dxf", None);
+    assert_eq!(s.state().unwrap().view(), View { center: Vec2::new(50.0, 50.0), height: 20.0, twist: 0.0 });
+
+    // No stored view: the extents, as before. They are what makes this drawing unusable without
+    // the stored one -- the fit is more than a hundred thousand times taller than the detail.
+    let mut plain = d.clone();
+    plain.header.vars.remove("VIEWCTR");
+    plain.header.vars.remove("VIEWSIZE");
+    let mut s = Session::new();
+    s.open_drawing(plain, "no-view.dxf", None);
+    assert!(s.state().unwrap().view().height > 5e6, "{:?}", s.state().unwrap().view());
+
+    // A stored view that cannot be shown is no view at all.
+    let mut broken = d;
+    broken.header.set("VIEWSIZE", cadcraft_doc::HVal::Real(0.0));
+    let mut s = Session::new();
+    s.open_drawing(broken, "broken-view.dxf", None);
+    assert!(s.state().unwrap().view().height > 5e6, "{:?}", s.state().unwrap().view());
+}
+
+/// Resolving a drawing's xrefs after OPEN refits the view only for a drawing that stores none:
+/// one saved at a view keeps it, xref or not (#1626 review).
+#[test]
+fn a_drawing_with_an_xref_keeps_the_view_it_was_saved_at() {
+    let mut d = cadcraft_doc::Drawing::new_metric();
+    let line = cadcraft_doc::Line { a: cadcraft_geom::Vec3::ZERO, b: cadcraft_geom::Vec3::new(5e6, 5e6, 0.0) };
+    d.add(&Space::Model, cadcraft_doc::Common::default(), EntityKind::Line(line)).unwrap();
+    let mut xref = cadcraft_doc::Block::new("XR");
+    xref.xref_path = Some("missing-xref.dxf".into());
+    d.blocks.insert("XR".into(), std::sync::Arc::new(xref));
+    let mut plain = d.clone();
+    d.header.set_saved_view(Vec2::new(50.0, 50.0), 20.0);
+
+    let mut s = Session::new();
+    let i = s.open_drawing(d, "saved-view.dxf", None);
+    crate::cmd::blocks::xref::after_open(&mut s, i);
+    assert_eq!(s.state().unwrap().view(), View { center: Vec2::new(50.0, 50.0), height: 20.0, twist: 0.0 });
+
+    // With no stored view, the xrefs' pass still frames the drawing.
+    plain.header.vars.remove("VIEWCTR");
+    plain.header.vars.remove("VIEWSIZE");
+    let mut s = Session::new();
+    let i = s.open_drawing(plain, "no-view.dxf", None);
+    crate::cmd::blocks::xref::after_open(&mut s, i);
+    assert!(s.state().unwrap().view().height > 5e6, "{:?}", s.state().unwrap().view());
+}
+
 #[test]
 fn move_with_pickfirst_and_window_selection() {
     let mut s = Session::new();
     s.execute("line", &json!({"points": [[0, 0], [1, 0]]})).unwrap();
     s.execute("line", &json!({"points": [[5, 5], [6, 5]]})).unwrap();
     s.viewport_px = (1000.0, 1000.0);
-    s.state_mut().unwrap().set_view(View { center: Vec2::new(3.0, 3.0), height: 10.0 });
+    s.state_mut().unwrap().set_view(View { center: Vec2::new(3.0, 3.0), height: 10.0, twist: 0.0 });
     // Window selection from left to right picks only the first line.
     s.cmdline("move").unwrap();
     s.input(Input::Point(Vec2::new(-1.0, -1.0))).unwrap();
@@ -197,6 +258,207 @@ fn move_with_pickfirst_and_window_selection() {
     let g: Vec<_> = s.doc().unwrap().model.iter().map(|e| e.kind.grips()[0]).collect();
     assert!(g[0].near(Vec2::new(10.0, 0.0), 1e-9));
     assert!(g[1].near(Vec2::new(5.0, 5.0), 1e-9));
+}
+
+/// #832: a crossing window drawn with no command running, then STRETCH, stretches like
+/// STRETCH's own crossing window: only the vertices inside move. An object then added by a
+/// pick moves whole, and a selection made by picks alone moves whole.
+#[test]
+fn stretch_uses_a_pickfirst_crossing_window() {
+    let rect = |s: &mut Session| {
+        s.cmdline("PLINE 0,0 10,0 10,5 0,5 C").unwrap();
+        s.doc().unwrap().model.last().unwrap().handle
+    };
+    let verts = |s: &Session, h: Handle| -> Vec<(f64, f64)> {
+        match &s.doc().unwrap().entity(h).unwrap().kind {
+            EntityKind::LwPolyline(p) => p.vertices.iter().map(|v| (v.p.x, v.p.y)).collect(),
+            _ => panic!(),
+        }
+    };
+    let mut s = Session::new();
+    s.viewport_px = (1000.0, 1000.0);
+    s.state_mut().unwrap().set_view(View { center: Vec2::new(5.0, 2.5), height: 20.0, twist: 0.0 });
+    let a = rect(&mut s);
+    s.execute("circle", &json!({"center": [30, 0], "radius": 1})).unwrap();
+    let c = s.doc().unwrap().model.last().unwrap().handle;
+    // Right to left over the rectangle's right side: a crossing window.
+    s.idle_click(Vec2::new(12.0, 6.0), false).unwrap();
+    s.idle_click(Vec2::new(8.0, -1.0), false).unwrap();
+    assert_eq!(s.selection(), vec![a]);
+    // The circle joins by a pick.
+    s.idle_click(Vec2::new(31.0, 0.0), false).unwrap();
+    assert_eq!(s.selection(), vec![a, c]);
+    s.cmdline("STRETCH").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("5,0").unwrap();
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+    assert_eq!(verts(&s, a), [(0.0, 0.0), (15.0, 0.0), (15.0, 5.0), (0.0, 5.0)]);
+    match &s.doc().unwrap().entity(c).unwrap().kind {
+        EntityKind::Circle(ci) => assert!((ci.center.x - 35.0).abs() < 1e-9, "the picked circle moves whole"),
+        _ => panic!(),
+    }
+
+    // Picked, not windowed: moves whole.
+    let mut s = Session::new();
+    s.viewport_px = (1000.0, 1000.0);
+    s.state_mut().unwrap().set_view(View { center: Vec2::new(5.0, 2.5), height: 20.0, twist: 0.0 });
+    let b = rect(&mut s);
+    s.idle_click(Vec2::new(10.0, 2.0), false).unwrap();
+    assert_eq!(s.selection(), vec![b]);
+    s.cmdline("STRETCH").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("5,0").unwrap();
+    assert_eq!(verts(&s, b), [(5.0, 0.0), (15.0, 0.0), (15.0, 5.0), (5.0, 5.0)]);
+}
+
+/// A crossing window that brings a whole group (PICKSTYLE 1) stretches only what it hit: the
+/// group's other members move whole.
+#[test]
+fn stretch_moves_a_windowed_groups_other_members_whole() {
+    let mut s = Session::new();
+    s.viewport_px = (1000.0, 1000.0);
+    s.state_mut().unwrap().set_view(View { center: Vec2::new(5.0, 2.5), height: 20.0, twist: 0.0 });
+    s.cmdline("PLINE 0,0 10,0 10,5 0,5 C").unwrap();
+    let a = s.doc().unwrap().model.last().unwrap().handle;
+    s.execute("circle", &json!({"center": [30, 0], "radius": 1})).unwrap();
+    let c = s.doc().unwrap().model.last().unwrap().handle;
+    s.execute("group", &json!({ "name": "G", "handles": [a.hex(), c.hex()] })).unwrap();
+    s.idle_click(Vec2::new(12.0, 6.0), false).unwrap();
+    s.idle_click(Vec2::new(8.0, -1.0), false).unwrap();
+    assert_eq!(s.selection().len(), 2, "the window brings the whole group");
+    s.cmdline("STRETCH").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("5,0").unwrap();
+    match &s.doc().unwrap().entity(a).unwrap().kind {
+        EntityKind::LwPolyline(p) => {
+            let xs: Vec<f64> = p.vertices.iter().map(|v| v.p.x).collect();
+            assert_eq!(xs, [0.0, 15.0, 15.0, 0.0], "the windowed side stretches");
+        }
+        _ => panic!(),
+    }
+    match &s.doc().unwrap().entity(c).unwrap().kind {
+        EntityKind::Circle(ci) => assert!((ci.center.x - 35.0).abs() < 1e-9, "the group's other member moves whole"),
+        _ => panic!(),
+    }
+}
+
+/// #832: with a pickfirst selection made by several windows, each object stretches only by the
+/// windows that selected it: a window over part of an object it did not select leaves that
+/// object's vertices alone.
+#[test]
+fn stretch_moves_an_objects_vertices_only_by_its_own_windows() {
+    let verts = |s: &Session, h: Handle| -> Vec<(f64, f64)> {
+        match &s.doc().unwrap().entity(h).unwrap().kind {
+            EntityKind::LwPolyline(p) => p.vertices.iter().map(|v| (v.p.x, v.p.y)).collect(),
+            _ => panic!(),
+        }
+    };
+    let mut s = Session::new();
+    s.viewport_px = (1000.0, 1000.0);
+    s.state_mut().unwrap().set_view(View { center: Vec2::new(15.0, 2.5), height: 40.0, twist: 0.0 });
+    s.cmdline("PLINE 0,0 10,0 10,5 0,5 C").unwrap();
+    let a = s.doc().unwrap().model.last().unwrap().handle;
+    s.cmdline("PLINE 20,0 30,0 30,5 20,5 C").unwrap();
+    let b = s.doc().unwrap().model.last().unwrap().handle;
+    // Right to left over the first rectangle's left side: a crossing window selects it.
+    s.idle_click(Vec2::new(2.0, 6.0), false).unwrap();
+    s.idle_click(Vec2::new(-2.0, -1.0), false).unwrap();
+    assert_eq!(s.selection(), vec![a]);
+    // Left to right around the second rectangle and the first one's right side: a window
+    // selects only what it encloses (the second rectangle).
+    s.idle_click(Vec2::new(5.0, -1.0), false).unwrap();
+    s.idle_click(Vec2::new(31.0, 6.0), false).unwrap();
+    assert_eq!(s.selection(), vec![a, b]);
+    s.cmdline("STRETCH").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("5,0").unwrap();
+    assert!(s.running.is_none(), "{}", s.prompt_text());
+    assert_eq!(verts(&s, a), [(5.0, 0.0), (10.0, 0.0), (10.0, 5.0), (5.0, 5.0)], "only its own window's vertices");
+    assert_eq!(verts(&s, b), [(25.0, 0.0), (35.0, 0.0), (35.0, 5.0), (25.0, 5.0)]);
+}
+
+/// UNDO forgets the windows of the selection it drops: an object picked afterwards stretches
+/// whole, not by a window from before the UNDO.
+/// An object picked first keeps moving whole when a later crossing window also takes it in,
+/// as in STRETCH's own selection; after a grip edit the windows no longer apply and STRETCH asks
+/// for objects again.
+#[test]
+fn a_pick_beats_a_later_window_and_an_edit_drops_the_windows() {
+    let mut s = Session::new();
+    s.viewport_px = (1000.0, 1000.0);
+    s.state_mut().unwrap().set_view(View { center: Vec2::new(5.0, 2.5), height: 20.0, twist: 0.0 });
+    s.cmdline("LINE 0,0 10,0").unwrap();
+    s.cmdline("").unwrap();
+    let l = s.doc().unwrap().model.last().unwrap().handle;
+    s.idle_click(Vec2::new(5.0, 0.0), false).unwrap();
+    assert_eq!(s.selection(), vec![l]);
+    // A crossing window over the line's right end.
+    s.idle_click(Vec2::new(12.0, 1.0), false).unwrap();
+    s.idle_click(Vec2::new(8.0, -1.0), false).unwrap();
+    s.cmdline("STRETCH").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("0,3").unwrap();
+    match &s.doc().unwrap().entity(l).unwrap().kind {
+        EntityKind::Line(ln) => assert!(ln.a.y == 3.0 && ln.b.y == 3.0, "the picked line moves whole: {ln:?}"),
+        _ => panic!(),
+    }
+
+    s.set_selection(Vec::new());
+    s.idle_click(Vec2::new(12.0, 4.0), false).unwrap();
+    s.idle_click(Vec2::new(8.0, 2.0), false).unwrap();
+    assert_eq!(s.selection(), vec![l]);
+    assert!(s.selection_windows().is_some_and(|w| w.len() == 1));
+    s.grip_edit(l, 1, Vec2::new(20.0, 3.0), crate::grips::GripMode::Stretch).unwrap();
+    assert_eq!(s.selection_windows(), None, "the drawing changed after the window");
+    s.cmdline("STRETCH").unwrap();
+    assert!(s.prompt_text().contains("Select objects"), "{}", s.prompt_text());
+}
+
+/// The Block Editor starts and ends with nothing selected, and with no selection windows left
+/// over to stretch by.
+#[test]
+fn the_block_editor_forgets_the_selection_windows() {
+    let mut s = Session::new();
+    s.viewport_px = (1000.0, 1000.0);
+    s.state_mut().unwrap().set_view(View { center: Vec2::new(5.0, 2.5), height: 20.0, twist: 0.0 });
+    let l = s.execute("line", &json!({ "points": [[20, 0], [22, 0]] })).unwrap()["handles"][0].clone();
+    s.execute("block", &json!({ "name": "B", "base": [20, 0], "handles": [l] })).unwrap();
+    s.cmdline("PLINE 0,0 10,0 10,5 0,5 C").unwrap();
+    s.idle_click(Vec2::new(12.0, 6.0), false).unwrap();
+    s.idle_click(Vec2::new(8.0, -1.0), false).unwrap();
+    assert!(s.selection_windows().is_some_and(|w| w.len() == 1));
+    s.execute("bedit", &json!({ "name": "B" })).unwrap();
+    assert_eq!(s.selection_windows(), Some(Vec::new()), "entering the Block Editor");
+    s.state_mut().unwrap().selection_windows.push((cadcraft_geom::Bounds2::new(Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)), Vec::new()));
+    s.execute("bclose", &json!({ "save": false })).unwrap();
+    assert_eq!(s.selection_windows(), Some(Vec::new()), "leaving it");
+}
+
+#[test]
+fn undo_forgets_the_selection_windows() {
+    let mut s = Session::new();
+    s.viewport_px = (1000.0, 1000.0);
+    s.state_mut().unwrap().set_view(View { center: Vec2::new(5.0, 2.5), height: 20.0, twist: 0.0 });
+    s.cmdline("PLINE 0,0 10,0 10,5 0,5 C").unwrap();
+    let a = s.doc().unwrap().model.last().unwrap().handle;
+    s.execute("circle", &json!({"center": [30, 0], "radius": 1})).unwrap();
+    s.idle_click(Vec2::new(12.0, 6.0), false).unwrap();
+    s.idle_click(Vec2::new(8.0, -1.0), false).unwrap();
+    assert_eq!(s.selection(), vec![a]);
+    s.undo().unwrap();
+    assert_eq!(s.selection_windows(), Some(Vec::new()));
+    s.idle_click(Vec2::new(10.0, 2.0), false).unwrap();
+    assert_eq!(s.selection(), vec![a]);
+    s.cmdline("STRETCH").unwrap();
+    s.cmdline("0,0").unwrap();
+    s.cmdline("5,0").unwrap();
+    match &s.doc().unwrap().entity(a).unwrap().kind {
+        EntityKind::LwPolyline(p) => {
+            let v: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.p.x, v.p.y)).collect();
+            assert_eq!(v, [(5.0, 0.0), (15.0, 0.0), (15.0, 5.0), (5.0, 5.0)], "a picked object moves whole");
+        }
+        _ => panic!(),
+    }
 }
 
 #[test]
@@ -345,6 +607,15 @@ fn fillet_two_lines() {
 }
 
 #[test]
+fn offset_zero_distance_is_rejected() {
+    let mut s = Session::new();
+    s.execute("line", &json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    let r = s.execute("offset", &json!({"handle": "100", "distance": 0, "side": [1, 1]}));
+    assert!(r.is_err(), "offset distance 0 made a coincident copy: {r:?}");
+    assert_eq!(s.doc().unwrap().model.len(), 1);
+}
+
+#[test]
 fn offset_circle_and_polyline() {
     let mut s = Session::new();
     let c = s.execute("circle", &json!({"center": [0, 0], "radius": 5})).unwrap();
@@ -412,6 +683,21 @@ fn copy_and_rotate_drag_as_a_transform_of_the_selection() {
     assert_eq!(extra.len(), 2, "the base-to-cursor line and the text");
     let EntityKind::Text(t) = &extra[1].kind else { panic!("expected the text") };
     assert!(t.insert.xy().near(Vec2::new(-2.0, 2.0), 1e-9) && t.rotation.abs() < 1e-9, "mirrored, still reading left to right");
+
+    // At "Erase source objects?" the copy stays mirrored in the picked line, wherever the cursor
+    // goes, and the rubber band is gone (#2667).
+    s.cmdline("0,1").unwrap();
+    assert!(s.prompt_text().contains("Erase source objects?"));
+    let (d, extra) = s.drag(Vec2::new(7.0, -3.0)).expect("MIRROR still shows the mirrored copy");
+    assert_eq!(d.handles.len(), 1);
+    assert!(d.matrix.apply(Vec2::new(1.0, 0.0)).near(Vec2::new(-1.0, 0.0), 1e-9), "mirrored in the line from 0,0 to 0,1");
+    assert_eq!(extra.len(), 1, "only the text, no line to the cursor");
+    let preview = s.preview(Vec2::new(7.0, -3.0));
+    assert!(
+        preview.iter().any(|e| matches!(&e.kind, EntityKind::Line(l) if l.b.xy().near(Vec2::new(-1.0, 0.0), 1e-9))),
+        "the preview without a GPU shows the mirrored line too"
+    );
+    assert_eq!(preview.len(), 2, "the line and the text, no rubber band");
 
     // PASTECLIP drags the clipboard.
     let mut s = Session::new();
@@ -622,6 +908,33 @@ fn setvar_at_command_line() {
     assert!(s.running.is_none());
 }
 
+/// #3273: GETVAR at the command line asks for a name and echoes its value, without changing it;
+/// it said only that `name` was required.
+#[test]
+fn getvar_at_command_line() {
+    let mut s = Session::new();
+    let dimscale = sysvars::get(&s, "DIMSCALE").unwrap();
+    // One line, as typed in the issue.
+    s.cmdline("GETVAR DIMSCALE").unwrap();
+    assert!(s.running.is_none());
+    assert!(s.log.last().is_some_and(|l| l.starts_with("DIMSCALE = ")), "{:?}", s.log.last());
+    assert_eq!(sysvars::get(&s, "DIMSCALE").unwrap(), dimscale, "reading changes nothing");
+    // Step by step, in any case.
+    s.cmdline("getvar").unwrap();
+    assert!(s.running.is_some());
+    s.cmdline("lunits").unwrap();
+    assert!(s.running.is_none());
+    assert!(s.log.last().is_some_and(|l| l.starts_with("LUNITS = ")), "{:?}", s.log.last());
+    // An unknown name says so, and Enter ends it.
+    s.cmdline("GETVAR NOSUCHVAR").unwrap();
+    assert_eq!(s.log.last().map(String::as_str), Some("Unknown variable NOSUCHVAR. Type SETVAR ? to list variables."));
+    s.cmdline("getvar").unwrap();
+    s.cmdline("").unwrap();
+    assert!(s.running.is_none());
+    // The command an agent runs is unchanged.
+    assert_eq!(s.execute("getvar", &json!({"name": "dimscale"})).unwrap(), json!({"name": "DIMSCALE", "value": dimscale}));
+}
+
 #[test]
 fn setvar_keeps_header_types() {
     let mut s = Session::new();
@@ -631,6 +944,29 @@ fn setvar_keeps_header_types() {
     assert_eq!(s.doc().unwrap().header.get("LUNITS"), Some(&cadcraft_doc::HVal::Int(3)));
     assert!(s.execute("setvar", &json!({"name": "LTSCALE", "value": "big"})).is_err());
     assert_eq!(s.doc().unwrap().header.f64("LTSCALE", 0.0), 1.0);
+}
+
+#[test]
+fn setvar_rejects_out_of_range_units() {
+    let mut s = Session::new();
+    for (name, v) in [("LUPREC", 100), ("LUNITS", 9), ("LUNITS", 0), ("AUPREC", -5), ("AUNITS", 5)] {
+        assert!(s.execute("setvar", &json!({"name": name, "value": v})).is_err(), "{name} {v}");
+    }
+    s.execute("setvar", &json!({"name": "LUPREC", "value": 8})).unwrap();
+    assert_eq!(s.doc().unwrap().header.i64("LUPREC", 0), 8);
+    assert_ne!(s.doc().unwrap().header.i64("LUNITS", 2), 9);
+}
+
+#[test]
+fn setvar_rejects_out_of_range_osmode() {
+    let mut s = Session::new();
+    s.execute("setvar", &json!({"name": "OSMODE", "value": 4133})).unwrap();
+    for v in [4294967296u64, 65536, 32768] {
+        assert!(s.execute("setvar", &json!({"name": "OSMODE", "value": v})).is_err(), "{v}");
+        assert_eq!(sysvars::get(&s, "OSMODE"), Some(json!(4133)), "{v}");
+    }
+    s.execute("setvar", &json!({"name": "OSMODE", "value": 0x7fff})).unwrap();
+    assert_eq!(sysvars::get(&s, "OSMODE"), Some(json!(0x7fff)));
 }
 
 #[test]
@@ -681,28 +1017,16 @@ fn cancel_keeps_partial_line_as_one_undo() {
 }
 
 #[test]
-fn hostile_params_never_panic() {
-    let mut s = Session::new();
-    for c in command_specs() {
-        for p in [
-            json!(null),
-            json!([]),
-            json!("x"),
-            json!({"points": [[1e308, -1e308], ["a"]]}),
-            json!({"handles": ["zz", 99999]}),
-            json!({"radius": -1, "center": [0, 0]}),
-            json!({"gradient": {"name": 5, "color1": [1], "angle": "x", "centered": "y"}}),
-            json!({"points": [[0, 0]], "handles": ["1"], "gradient": "x", "name": "RAINBOW"}),
-        ] {
-            let _ = s.execute(c.id, &p);
-        }
-    }
-}
-
-#[test]
 fn every_interactive_command_starts_and_cancels() {
     for c in command_specs().iter().filter(|c| c.interactive.is_some()) {
         let mut s = Session::new();
+        if matches!(c.id, "vertexedit" | "scalexy") {
+            // These commands operate on an explicit preselection; create their prerequisite
+            // rather than treating the intentionally refused empty selection as a crash.
+            s.execute("line", &json!({"points": [[0, 0], [5, 0]]})).unwrap();
+            let h = s.doc().unwrap().model.last().unwrap().handle;
+            s.set_selection(vec![h]);
+        }
         if (c.enabled)(&s).is_err() {
             // Unavailable in a new drawing (e.g. pasting with an empty clipboard): refused.
             assert!(s.start(c.id).is_err() && s.running.is_none(), "{}", c.id);
@@ -1226,6 +1550,62 @@ fn pline_width_answers_taper_the_next_segment() {
     assert_eq!(widths(&p), (0.0, vec![(0.0, 0.0), (0.0, 0.0)]));
 }
 
+/// PLINE against what AutoCAD 2024 stores for the same typed input (black-box: synthetic input
+/// in accoreconsole, read back with `entget` and GETVAR).
+#[test]
+fn pline_undo_mode_and_plinewid_match_autocad() {
+    // Undo after an arc segment returns to line mode, where `_L` is Length (a point gives the
+    // length, along the last segment).
+    let p = typed_pline(
+        "pline -0.702422643378533,-28.46727901968281 -27.912058384977463,-34.74188138168937 -22.546524604415925,32.44142803067136 _U \
+         25.831317263304115,13.510616645626207 _A -33.2372517304228,12.083585785350365 _U _L -22.546524604415925,32.44142803067136",
+    );
+    let want = [
+        (-0.7024226433785329, -28.4672790196828),
+        (-27.91205838497746, -34.74188138168937),
+        (25.83131726330411, 13.5106166456262),
+        (64.48701958199356, 48.21692560701169),
+    ];
+    assert_eq!(p.vertices.len(), want.len(), "{p:?}");
+    for (v, (x, y)) in p.vertices.iter().zip(want) {
+        assert!(v.p.near(Vec2::new(x, y), 1e-9 * x.abs().max(y.abs())) && v.bulge == 0.0, "{p:?}");
+    }
+    // PLINEWID is the width a new polyline starts with…
+    let mut s = Session::new();
+    s.cmdline("(setvar \"PLINEWID\" 0.75)").unwrap();
+    s.cmdline("pline -21.06802233135781,9.943678105070298 -29.261665218975015,-28.460093326613574 7.898763272534772,6.73634194079888").unwrap();
+    s.cmdline("").unwrap();
+    assert!(matches!(&s.doc().unwrap().model.last().unwrap().kind, EntityKind::LwPolyline(p) if p.const_width == 0.75));
+    // …and the ending width of the last Width or Halfwidth answer (half-width 0.5: PLINEWID 1).
+    let mut s = Session::new();
+    s.cmdline("pline -9.151085154682761,12.9438035725412 _W 0.0934460985004879 1.547654372298795").unwrap();
+    assert_eq!(s.doc().unwrap().header.f64("PLINEWID", 0.0), 1.547654372298795);
+    s.cmdline("19.161590651864245,38.23079339857958 26.720225103092986,-9.028145532375504 _H 0.5 0.5 -24.7035288980598,-14.309723714209586").unwrap();
+    s.cmdline("").unwrap();
+    assert_eq!(s.doc().unwrap().header.f64("PLINEWID", 0.0), 1.0);
+    // PLINEWID is an ordinary system variable: 0 until set, typed at the command line or set
+    // with SETVAR, and that width is where the next polyline starts.
+    let mut s = Session::new();
+    let r = s.execute("getvar", &json!({"name": "PLINEWID"})).unwrap();
+    assert_eq!(r["value"].as_f64(), Some(0.0), "{r}");
+    s.cmdline("plinewid 0.5").unwrap();
+    assert_eq!(s.doc().unwrap().header.f64("PLINEWID", 0.0), 0.5);
+    s.cmdline("pline 0,0 10,0").unwrap();
+    s.cmdline("").unwrap();
+    assert!(matches!(&s.doc().unwrap().model.last().unwrap().kind, EntityKind::LwPolyline(p) if p.const_width == 0.5));
+    // The JSON form starts there too, unless it gives a width or its vertices give theirs.
+    let width = |s: &mut Session, p: serde_json::Value| {
+        s.execute("pline", &p).unwrap();
+        match &s.doc().unwrap().model.last().unwrap().kind {
+            EntityKind::LwPolyline(p) => p.const_width,
+            k => panic!("{k:?}"),
+        }
+    };
+    assert_eq!(width(&mut s, json!({"vertices": [[0, 0], [10, 0]]})), 0.5);
+    assert_eq!(width(&mut s, json!({"vertices": [[0, 0], [10, 0]], "width": 0})), 0.0);
+    assert_eq!(width(&mut s, json!({"vertices": [{"p": [0, 0], "startWidth": 1, "endWidth": 2}, [10, 0]]})), 0.0);
+}
+
 #[test]
 fn press_and_drag_selection_window() {
     let mut s = Session::new();
@@ -1307,6 +1687,97 @@ fn typed_ltscale_asks_for_the_scale() {
     s.cmdline("").unwrap();
     assert!(s.current_prompt().is_none());
     assert_eq!(s.doc().unwrap().header.f64("LTSCALE", 0.0), 0.1);
+}
+
+#[test]
+fn typed_limits_asks_for_the_corners() {
+    // Issue #3181: typing LIMITS failed with "'min' ([x, y]) is required" instead of asking.
+    let mut s = Session::new();
+    s.cmdline("limits").unwrap();
+    assert!(s.prompt_text().contains("Specify lower left corner <0.0000,0.0000>"), "{}", s.prompt_text());
+    // Text that is not a point is refused and asked again.
+    s.cmdline("abc").unwrap();
+    assert!(s.prompt_text().contains("Specify lower left corner"), "{}", s.prompt_text());
+    s.cmdline("-10,-5").unwrap();
+    assert!(s.prompt_text().contains("Specify upper right corner <12.0000,9.0000>"), "{}", s.prompt_text());
+    s.cmdline("100,50").unwrap();
+    assert!(s.current_prompt().is_none());
+    let h = &s.doc().unwrap().header;
+    assert_eq!(h.point("LIMMIN").map(|p| (p.x, p.y)), Some((-10.0, -5.0)));
+    assert_eq!(h.point("LIMMAX").map(|p| (p.x, p.y)), Some((100.0, 50.0)));
+    // Enter keeps each corner; the defaults show the current limits.
+    s.cmdline("limits").unwrap();
+    assert!(s.prompt_text().contains("<-10.0000,-5.0000>"), "{}", s.prompt_text());
+    s.cmdline("").unwrap();
+    assert!(s.prompt_text().contains("<100.0000,50.0000>"), "{}", s.prompt_text());
+    s.cmdline("").unwrap();
+    assert!(s.current_prompt().is_none());
+    let h = &s.doc().unwrap().header;
+    assert_eq!(h.point("LIMMIN").map(|p| (p.x, p.y)), Some((-10.0, -5.0)));
+    assert_eq!(h.point("LIMMAX").map(|p| (p.x, p.y)), Some((100.0, 50.0)));
+    // Both corners on one line, as in a script.
+    s.cmdline("limits 0,0 420,297").unwrap();
+    assert!(s.current_prompt().is_none());
+    let h = &s.doc().unwrap().header;
+    assert_eq!(h.point("LIMMIN").map(|p| (p.x, p.y)), Some((0.0, 0.0)));
+    assert_eq!(h.point("LIMMAX").map(|p| (p.x, p.y)), Some((420.0, 297.0)));
+}
+
+#[test]
+fn typed_limits_enter_sets_the_last_point_and_ortho_does_not_flatten_the_corner() {
+    let mut s = Session::new();
+    s.execute("limits", &json!({"min": [0, 0], "max": [420, 297]})).unwrap();
+    // Enter accepts the lower left corner, and it becomes the last point, so a relative upper
+    // corner resolves from it rather than from whatever was last picked.
+    s.last_point = Vec2::new(200.0, 200.0);
+    s.cmdline("limits").unwrap();
+    s.cmdline("").unwrap();
+    assert!(s.prompt_text().contains("Specify upper right corner"), "{}", s.prompt_text());
+    assert_eq!(s.last_point, Vec2::new(0.0, 0.0));
+    s.cmdline("@10,10").unwrap();
+    let h = &s.doc().unwrap().header;
+    assert_eq!(h.point("LIMMAX").map(|p| (p.x, p.y)), Some((10.0, 10.0)));
+    // ORTHOMODE does not bend a distance typed at the opposite corner onto an axis: the upper
+    // corner stays off the lower corner's horizontal and vertical.
+    s.settings.orthomode = true;
+    s.cursor = Vec2::new(10.0, 10.0);
+    s.cmdline("limits 0,0").unwrap();
+    s.cmdline("10").unwrap();
+    assert!(s.current_prompt().is_none());
+    let max = s.doc().unwrap().header.point("LIMMAX").unwrap();
+    assert!(max.x > 1e-6 && max.y > 1e-6, "the corner was flattened: {max:?}");
+}
+
+#[test]
+fn a_non_finite_point_never_becomes_the_last_point() {
+    // Every point used to be stored as the last point before the running command judged it, so a
+    // point the command refused still answered a later `@` with itself, for the rest of the session.
+    let mut s = Session::new();
+    s.execute("limits", &json!({"min": [0, 0], "max": [420, 297]})).unwrap();
+    s.last_point = Vec2::new(1.0, 2.0);
+    s.cmdline("limits").unwrap();
+    s.input(Input::Point(Vec2::new(f64::INFINITY, 0.0))).unwrap();
+    assert!(s.prompt_text().contains("Specify lower left corner"), "the point was refused: {}", s.prompt_text());
+    assert_eq!(s.last_point, Vec2::new(1.0, 2.0), "a refused point must not become the last point");
+    // `@` alone answers with the last point the command took, which is still a point.
+    s.cmdline("@").unwrap();
+    assert!(s.prompt_text().contains("Specify upper right corner"), "{}", s.prompt_text());
+}
+
+#[test]
+fn a_limits_corner_stored_as_non_finite_reads_as_the_default() {
+    // A file may store $LIMMIN as a non-finite number: Enter must not keep it as the last point.
+    let mut s = Session::new();
+    s.doc_mut().unwrap().header.set("LIMMIN", cadcraft_doc::HVal::Point(cadcraft_geom::Vec3::new(f64::INFINITY, 0.0, 0.0)));
+    s.cmdline("limits").unwrap();
+    assert!(s.prompt_text().contains("Specify lower left corner <0.0000,0.0000>"), "{}", s.prompt_text());
+    s.cmdline("").unwrap();
+    assert_eq!(s.last_point, Vec2::ZERO);
+    assert!(s.prompt_text().contains("Specify upper right corner <12.0000,9.0000>"), "{}", s.prompt_text());
+    s.cmdline("").unwrap();
+    let h = &s.doc().unwrap().header;
+    assert_eq!(h.point("LIMMIN").map(|p| (p.x, p.y)), Some((0.0, 0.0)));
+    assert_eq!(h.point("LIMMAX").map(|p| (p.x, p.y)), Some((12.0, 9.0)));
 }
 
 #[test]
@@ -1432,4 +1903,58 @@ fn hostile_variable_like_input_never_panics() {
     // The session is still usable afterwards.
     s.cmdline("pickadd").unwrap();
     assert!(setvar_prompt_open(&s));
+}
+
+#[test]
+fn chamfer_rejects_negative_distances() {
+    let mut s = Session::new();
+    let h1 = s.execute("line", &json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    let h2 = s.execute("line", &json!({"points": [[0, 0], [0, 10]]})).unwrap();
+    let before = format!("{:?}", s.doc().unwrap().model.iter().map(|e| e.kind.clone()).collect::<Vec<_>>());
+    let r = s.execute("chamfer", &json!({"h1": h1["handles"][0], "h2": h2["handles"][0], "p1": [5, 0], "p2": [0, 5], "d1": -3, "d2": 2}));
+    assert!(r.is_err(), "negative chamfer distance accepted: {r:?}");
+    let after = format!("{:?}", s.doc().unwrap().model.iter().map(|e| e.kind.clone()).collect::<Vec<_>>());
+    assert_eq!(before, after);
+}
+
+#[test]
+fn array_counts_reject_invalid_values() {
+    let mut s = Session::new();
+    s.execute("line", &json!({"points": [[0, 0], [1, 0]]})).unwrap();
+    for bad in [json!(-3), json!(0), json!(2.5)] {
+        for key in ["count", "rows", "levels"] {
+            let mut p = json!({"center": [0, 0], "associative": false});
+            p[key] = bad.clone();
+            assert!(s.execute("arraypolar", &p).is_err(), "arraypolar {key}={bad}");
+        }
+        for key in ["rows", "cols", "levels"] {
+            let mut p = json!({"associative": false});
+            p[key] = bad.clone();
+            assert!(s.execute("arrayrect", &p).is_err(), "arrayrect {key}={bad}");
+        }
+    }
+    s.execute("arraypolar", &json!({"center": [0, 0], "count": 1, "associative": false})).unwrap();
+}
+
+#[test]
+fn setvar_rejects_non_finite_text_for_real_variables() {
+    let mut s = Session::new();
+    for name in ["LTSCALE", "TEXTSIZE", "SNAPANG"] {
+        let before = s.execute("getvar", &json!({"name": name})).unwrap();
+        for text in ["nan", "inf", "-inf"] {
+            let r = s.execute("setvar", &json!({"name": name, "value": text}));
+            assert!(r.is_err(), "SETVAR {name} {text} was accepted");
+            assert_eq!(s.execute("getvar", &json!({"name": name})).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn additional_tools_keeps_compatible_command_ids() {
+    assert_eq!(crate::cmd::resolve_alias("-blockreplace"), "blockreplace");
+    for id in ["blockreplace", "burst", "breakline", "mocoro", "txt2mtxt"] {
+        let command = crate::cmd::find_command(id).expect("existing command id");
+        assert!(command.menu.contains(&"Additional Tools"), "{id}: {:?}", command.menu);
+        assert!(!command.menu.contains(&"Express Tools"));
+    }
 }

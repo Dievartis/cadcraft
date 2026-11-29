@@ -43,10 +43,12 @@ fn template_for(p: &Value) -> Result<Option<String>> {
 /// NEW from a template, or `None` when the call names none (a blank drawing then).
 pub(super) fn run_new(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     let Some(path) = template_for(p)? else { return Ok(None) };
-    let d = read_template(&path)?;
+    let mut d = read_template(&path)?;
+    anchor_images(&mut d, &path)?;
     s.untitled_counter = s.untitled_counter.saturating_add(1);
     let title = format!("Drawing{}", s.untitled_counter);
     let i = s.open_drawing(d, &title, None);
+    super::super::image::after_open(s, i);
     // An empty template shows its drawing limits.
     if let Some(st) = s.docs.get_mut(i)
         && st.doc.extents(&cadcraft_doc::Space::Model).is_empty()
@@ -59,9 +61,40 @@ pub(super) fn run_new(s: &mut Session, p: &Value) -> Result<Option<Value>> {
         && hi.y > lo.y
     {
         let center = cadcraft_geom::Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
-        st.set_view_quiet(crate::View { center, height: (hi.y - lo.y).max(1e-6) });
+        let twist = st.view().twist;
+        st.set_view_quiet(crate::View { center, height: (hi.y - lo.y).max(1e-6), twist });
     }
     Ok(Some(json!({ "index": i, "title": title, "template": path })))
+}
+
+/// New drawings have no file path. Anchor linked images to the template folder so
+/// a title-block logo keeps working after the new drawing is saved elsewhere.
+fn anchor_images(d: &mut Drawing, path: &str) -> Result<()> {
+    use cadcraft_doc::EntityKind;
+    let parent = std::path::Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    let base = std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let stores = std::iter::once(&d.model).chain(d.layouts.iter().map(|l| &l.entities)).chain(d.blocks.values().map(|b| &b.entities));
+    let updates: Vec<_> = stores
+        .flat_map(|store| store.iter())
+        .filter_map(|e| {
+            let EntityKind::Image(image) = &e.kind else { return None };
+            if image.path.is_empty() || !std::path::Path::new(&image.path).is_relative() {
+                return None;
+            }
+            Some((e.handle, image.path.clone(), base.join(&image.path).to_string_lossy().into_owned()))
+        })
+        .collect();
+    for (handle, old, path) in updates {
+        if let Some(pixels) = d.rasters.get(&old).cloned() {
+            d.rasters.insert(&path, pixels);
+        }
+        d.modify_entity(handle, |e| {
+            if let EntityKind::Image(i) = &mut e.kind {
+                i.path = path;
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// Read a template drawing through the io hooks (DWG content for `.dwt`, or DXF).
@@ -72,10 +105,13 @@ fn read_template(path: &str) -> Result<Drawing> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// The bytes of the template at `path`, once the automation roots allow reading it.
 fn read_bytes(path: &str) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| bad("new", format!("template {path}: {e}")))
+    crate::file_access::check_read(path).map_err(|e| bad("new", e))?;
+    crate::capped_read::read_capped(std::path::Path::new(path), super::MAX_DRAWING_BYTES).map_err(|e| bad("new", format!("template {path}: {e}")))
 }
 
+/// The bytes of the template at `path`, held to the automation roots.
 #[cfg(target_arch = "wasm32")]
 fn read_bytes(path: &str) -> Result<Vec<u8>> {
     Err(bad("new", format!("template {path}: paths are not available on the web")))

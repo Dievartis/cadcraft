@@ -18,7 +18,7 @@ const TOOLBAR: &[&[(Icon, &str, &str, Option<&str>)]] = &[
     ],
     &[(Icon::Undo, "u", "Undo", Some("Cmd+Z")), (Icon::Redo, "redo", "Redo", Some("Cmd+Shift+Z"))],
     &[
-        (Icon::Plot, "plot", "Print", None),
+        (Icon::Plot, "plot", "Plot", None),
         (Icon::Publish, "publish", "Batch Publish", None),
         (Icon::PageSetup, "pagesetup", "Page Setup Manager", None),
         (Icon::Preview, "preview", "Plot Preview", None),
@@ -36,9 +36,39 @@ const TOOLBAR: &[&[(Icon, &str, &str, Option<&str>)]] = &[
         (Icon::Layers, "ui.dialog.layers", "Layer Properties Manager", None),
         (Icon::Blocks, "ui.dialog.blocks", "Blocks", None),
     ],
-    &[(Icon::Measure, "dist", "Measure Distance", None), (Icon::List, "list", "List", None), (Icon::Area, "area", "Area", None)],
+    &[(Icon::Measure, MEASURE, "Measure", None), (Icon::List, "list", "List", None), (Icon::Area, "area", "Area", None)],
     &[(Icon::Help, "ui.dialog.about", "Help", None)],
 ];
+
+/// The Measure button: not a command, it drops down [`MEASURE_MENU`].
+const MEASURE: &str = "ui.measure";
+/// What the Measure button offers, as AutoCAD's Measure drop-down does: MEASUREGEOM's options.
+const MEASURE_MENU: &[(&str, &str)] = &[
+    ("measure.quick", "Quick"),
+    ("dist", "Distance"),
+    ("radius.measure", "Radius"),
+    ("angle.measure", "Angle"),
+    ("area", "Area"),
+    ("volume.measure", "Volume"),
+];
+
+/// The Measure drop-down's entries; the one chosen goes to `clicked`.
+fn measure_items(ui: &mut egui::Ui, clicked: &mut Option<&'static str>) {
+    for (command, label) in MEASURE_MENU {
+        let response = ui.button(crate::i18n::t(label));
+        crate::control::record_widget(ui, &response, label, "button", None);
+        if response.clicked() {
+            *clicked = Some(command);
+            ui.close();
+        }
+    }
+}
+
+/// The small arrow that marks a tool bar button with a drop-down, in the corner of `br`.
+fn paint_drop_arrow(painter: &egui::Painter, br: Rect, color: egui::Color32) {
+    let c = br.right_bottom() - vec2(4.0, 4.0);
+    painter.add(egui::Shape::convex_polygon(vec![c + vec2(-3.0, -2.0), c + vec2(3.0, -2.0), c + vec2(0.0, 1.5)], color, Stroke::NONE));
+}
 
 /// Height of the macOS integrated title row (#161). AppKit draws the traffic lights itself,
 /// centred in the standard 28 pt title-bar band at the top of the window; moving them would take
@@ -96,7 +126,10 @@ pub fn title_and_toolbar(app: &mut CadApp, ui: &mut egui::Ui) {
                         ui.horizontal(|ui| {
                             for group in TOOLBAR {
                                 for (icon, cmd, tip, _) in *group {
-                                    if icons::button(ui, *icon, size, tip, false).clicked() {
+                                    let response = icons::button(ui, *icon, size, tip, false);
+                                    if *cmd == MEASURE {
+                                        egui::Popup::menu(&response).show(|ui| measure_items(ui, &mut clicked));
+                                    } else if response.clicked() {
                                         clicked = Some(*cmd);
                                     }
                                 }
@@ -124,7 +157,11 @@ pub fn title_and_toolbar(app: &mut CadApp, ui: &mut egui::Ui) {
                         None => crate::i18n::t(label).to_string(),
                     };
                     icons::describe_control(ui, &resp, &tip, None, false);
-                    if resp.on_hover_text(tip).clicked() {
+                    let resp = resp.on_hover_text(tip);
+                    if *cmd == MEASURE {
+                        paint_drop_arrow(ui.painter(), br, t.text);
+                        egui::Popup::menu(&resp).show(|ui| measure_items(ui, &mut clicked));
+                    } else if resp.clicked() {
                         clicked = Some(*cmd);
                     }
                     x += size + 6.0;
@@ -148,6 +185,10 @@ pub fn title_and_toolbar(app: &mut CadApp, ui: &mut egui::Ui) {
                             ui.separator();
                         }
                         for (_, command, label, _) in *group {
+                            if *command == MEASURE {
+                                ui.menu_button(crate::i18n::t(label), |ui| measure_items(ui, &mut clicked));
+                                continue;
+                            }
                             let response = ui.button(crate::i18n::t(label));
                             crate::control::record_widget(ui, &response, label, "button", None);
                             if response.clicked() {
@@ -175,6 +216,16 @@ pub fn file_tabs(app: &mut CadApp, ui: &mut egui::Ui) {
         let ib = Rect::from_min_size(pos2(x, r.top() + 4.0), vec2(18.0, 18.0));
         icons::paint(ui.painter(), ib.shrink(1.0), Icon::Switcher, false);
         x += 24.0;
+        let led = Rect::from_min_size(pos2(x, r.top() + 4.0), vec2(18.0, 18.0));
+        let selected = !app.session.selection().is_empty();
+        let color = if selected { egui::Color32::from_rgb(230, 65, 65) } else { egui::Color32::from_rgb(60, 190, 95) };
+        ui.painter().circle_filled(led.center(), 4.5, color);
+        ui.interact(led, ui.scope_id().with("selection-led"), Sense::hover()).on_hover_text(if selected {
+            "Selection active"
+        } else {
+            "No selection"
+        });
+        x += 22.0;
         let plus = Rect::from_min_size(pos2(x, r.top() + 4.0), vec2(18.0, 18.0));
         let presp = ui.interact(plus, ui.scope_id().with("tab+"), Sense::click());
         icons::paint(ui.painter(), plus.shrink(2.0), Icon::Plus, false);
@@ -381,8 +432,9 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
         ];
         let size = 20.0;
         let rx = r.right() - 8.0 - toggles.len() as f32 * (size + 4.0);
-        // Coordinates.
+        // Coordinates, in the current UCS.
         let coord = app.canvas.cursor.map(|c| {
+            let c = app.session.ucs_point(c);
             let (lu, lp) = app.session.doc().map(|d| (d.header.i64("LUNITS", 2), d.header.i64("LUPREC", 4))).unwrap_or((2, 4));
             format!(
                 "{}, {}, {}",
@@ -506,7 +558,7 @@ pub fn status_bar(app: &mut CadApp, ui: &mut egui::Ui) {
         // A transient message occupies the same bounded readout slot as coordinates.
         // Ellipsis and a tooltip keep either value readable without covering layout tabs.
         let message = app.status.as_ref().filter(|(_, at)| crate::now_ms() - at < 5000.0).map(|(message, _)| message);
-        let readout = message.cloned().or(coord);
+        let readout = message.map(|m| crate::i18n::echo(m).into_owned()).or(coord);
         if let Some(text) = readout {
             let left = x + 8.0;
             let width = (coord_right - left).max(0.0);
@@ -539,7 +591,7 @@ pub fn start_page(app: &mut CadApp, ui: &mut egui::Ui) {
     p.text(
         pos2(left.left() + 34.0, left.top() + 98.0),
         egui::Align2::LEFT_CENTER,
-        crate::tf!("Version {version}", version = env!("CARGO_PKG_VERSION")),
+        crate::tf!("Version {version}", version = crate::version_text()),
         crate::theme::small(),
         t.text_faint,
     );
@@ -639,5 +691,20 @@ mod tests {
         assert_eq!(visible_tabs(&w, Some(3), 0.0), 3..4);
         assert_eq!(visible_tabs(&w, Some(9), f32::NAN), 0..0);
         assert_eq!(visible_tabs(&[], Some(0), 100.0), 0..0);
+    }
+
+    #[test]
+    fn a_click_on_a_layout_tab_switches_to_it() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        app.run("layout.new", json!({})).unwrap();
+        app.run("layout.set", json!({"name": "Model"})).unwrap();
+        app.start("pipeadd");
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1266.0, 1310.0)).build_ui_state(|ui, app: &mut CadApp| app.ui(ui), app);
+        h.run_steps(3);
+        let name = h.state().session.state().unwrap().doc.layouts.first().unwrap().name.clone();
+        h.get_by_label(&name).click();
+        h.run_steps(3);
+        assert!(matches!(&h.state().session.state().unwrap().space, cadcraft_doc::Space::Paper(n) if *n == name));
     }
 }

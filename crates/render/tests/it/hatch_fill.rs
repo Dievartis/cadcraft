@@ -183,6 +183,19 @@ fn pattern_swatches_stay_in_their_square_and_show_a_few_repeats() {
 }
 
 #[test]
+fn a_swatch_mostly_made_of_gaps_shows_every_family() {
+    // AR-CONC's dash repeats are mostly gaps: at the usual scale its swatch would pass the cap and
+    // lose its last families (the dots), leaving open stones.
+    let Some(p) = cadcraft_doc::library::pattern("AR-CONC") else { panic!("AR-CONC") };
+    let runs = cadcraft_render::pattern_swatch(&p.lines, 1.0);
+    // Zoomed in to about one tile, so the stones read at a swatch's size.
+    assert!(runs.len() <= 125, "{} runs", runs.len());
+    assert!(runs.iter().any(|r| r.len() == 1), "no dots");
+    // Zoomed in only that far: stones (three sides each) still show.
+    assert!(runs.iter().filter(|r| r.len() == 2).count() >= 15, "too few stone sides");
+}
+
+#[test]
 fn brick_joints_are_drawn_once_half_a_brick_apart_course_to_course() {
     let l = draw(hatch("BRICK", vec![square(0.0, 2.0)]), "0");
     // Vertical joints: (x, course) for every vertical segment, rounded.
@@ -210,4 +223,15 @@ fn brick_joints_are_drawn_once_half_a_brick_apart_course_to_course() {
         let next = xs(course + 1);
         assert!(next.iter().all(|nx| (nx - x[0]).rem_euclid(500) == 250), "courses {course}/{}: {x:?} {next:?}", course + 1);
     }
+}
+
+/// A pattern with a huge number of tiny dashes makes a swatch of a few thousand runs, stopping
+/// there; and many scanlines over a many-edged boundary are charged to the hatch's work allowance.
+#[test]
+fn compact_patterns_stop_at_the_swatch_limits() {
+    let lines = vec![PatternLine { angle: 0.0, origin: (0.0, 0.0), delta: (0.0, 1.0), dashes: vec![1e-6, -1e-6] }];
+    let started = std::time::Instant::now();
+    let runs = cadcraft_render::pattern_swatch(&lines, 1.0);
+    assert!(!runs.is_empty() && runs.len() <= 4000, "{}", runs.len());
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }

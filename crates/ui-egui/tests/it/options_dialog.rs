@@ -59,9 +59,15 @@ fn typed_and_menu_open_the_dialog_json_never_does() {
     a.cmdline(r#"options {"PICKBOX": 4}"#);
     assert!(a.ui.dialog.is_none());
     assert_eq!(a.session.settings.pickbox, 4.0);
-    // Tools ▸ Options… is in the menu.
-    let tools = menus::tree(&a).into_iter().find(|(m, _)| m == "Tools").map(|(_, e)| e).unwrap_or_default();
-    assert!(tools.iter().any(|e| matches!(e, menus::Entry::Item { id, .. } if id == "options")));
+    // Edit opens three distinct settings windows.
+    let edit = menus::tree(&a).into_iter().find(|(m, _)| m == "Edit").map(|(_, e)| e).unwrap_or_default();
+    for id in ["options", "ui.dialog.dsettings", "ui.dialog.tool-settings"] {
+        assert!(edit.iter().any(|e| matches!(e, menus::Entry::Item { id: found, .. } if found == id)), "{id}");
+    }
+    menus::activate(&mut a, "ui.dialog.dsettings");
+    assert_eq!(a.ui.dialog.as_deref(), Some("dsettings"));
+    menus::activate(&mut a, "ui.dialog.tool-settings");
+    assert_eq!(a.ui.dialog.as_deref(), Some("tool-settings"));
 }
 
 #[test]
@@ -138,7 +144,7 @@ fn hostile_saved_profiles_are_ignored() {
         "[]".into(),
         r#"{"sysvars": "PICKBOX"}"#.into(),
         r#"{"sysvars": {"PICKBOX": "x", "LUNITS": 4, "FONTALT": "evil.ttf"}, "modelBackground": "red", "snapMarkerSize": -1}"#.into(),
-        format!(r#"{{"sysvars": {{"PICKBOX": 5}}, "pad": "{}"}}"#, "x".repeat(70_000)),
+        format!(r#"{{"sysvars": {{"PICKBOX": 5}}, "pad": "{}"}}"#, "x".repeat(options::MAX_PROFILE_BYTES)),
     ] {
         let mut b = app();
         b.load_profile(&bad);
@@ -232,15 +238,23 @@ fn selection_highlight_settings_set_save_and_show_in_the_selection_tab() {
     ] {
         assert!(text.contains(label), "{label} missing from:\n{text}");
     }
-    // HIGHLIGHT, SELECTIONEFFECT and PREVIEWEFFECT are typed, not offered (as in AutoCAD), so
-    // the highlight can't be switched off or changed by accident.
+    // HIGHLIGHT is typed, not offered (as in AutoCAD), so the highlight can't be switched off by
+    // accident; the effects are in Visual Effect Settings, not on the tab.
     for label in ["Highlight selected objects", "Preview effect", "Dashed"] {
         assert!(!text.contains(label), "{label} offered");
     }
-    // Visual Effect Settings: the selection area and the preview filter.
+    // Visual Effect Settings: the preview and selection effects, the selection area and the
+    // preview filter.
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("cc_options_visual_effects"), true));
     let text = render(&mut a, &ctx);
     for label in [
+        "Selection Preview Effect",
+        "Dash",
+        "Thicken",
+        "Both",
+        "Selected Objects Effect",
+        "Dashed",
+        "Selection color",
         "Selection Area Effect",
         "Indicate selection area",
         "Window selection color:",
@@ -251,4 +265,23 @@ fn selection_highlight_settings_set_save_and_show_in_the_selection_tab() {
     ] {
         assert!(text.contains(label), "{label} missing from:\n{text}");
     }
+}
+
+#[test]
+fn reset_brings_back_hidden_menu_bar_toolbar_and_status_bar() {
+    // #1240: with the in-window menu bar, the toolbar and the status bar hidden, OPTIONS ▸ Reset
+    // to Defaults (typed, or from the right-click menu) is the way back.
+    let mut a = app();
+    let d = cadcraft_ui_egui::UiState::default();
+    a.ui.in_window_menu = !d.in_window_menu;
+    a.ui.show_toolbar = false;
+    a.ui.show_status_bar = false;
+    a.ui.show_command_line = false;
+    a.ui.show_palettes = false;
+    a.run("options", json!({"reset": true})).unwrap();
+    assert_eq!(a.ui.in_window_menu, d.in_window_menu);
+    assert_eq!(a.ui.show_toolbar, d.show_toolbar);
+    assert_eq!(a.ui.show_status_bar, d.show_status_bar);
+    assert_eq!(a.ui.show_command_line, d.show_command_line);
+    assert_eq!(a.ui.show_palettes, d.show_palettes);
 }

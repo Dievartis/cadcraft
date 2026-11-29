@@ -1,0 +1,31 @@
+name: CADCraft Debug Windows
+on:
+  push:
+    branches: [reprise/cadcraft-debug-01]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-debug:
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test hatch capture and DXF reopening
+        run: cargo test --locked -p cadcraft-ui-egui --lib hatchdlg::tests
+      - name: Build Windows Debug
+        run: cargo build --locked -p cadcraft -p cadcraft-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CADCraft-Debug-Windows-x64
+          path: |
+            target/debug/cadcraft.exe
+            target/debug/cadcraft-cli.exe
+            LICENSE-APACHE
+            LICENSE-MIT
+            NOTICE
+            ATTRIBUTION.md
+            licenses/
+          if-no-files-found: error

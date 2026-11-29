@@ -9,9 +9,22 @@ use crate::CadApp;
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 
+/// The hatch pattern picker.
+mod building;
+/// Rows the engine describes (text, mtext, dimensions).
+mod described;
+mod electricity;
+mod furniture;
+mod hvachelp;
 #[cfg(test)]
 mod layer_menu_tests;
-/// The hatch pattern picker.
+mod objects;
+mod plumbing;
+pub(crate) use objects::pipe_service_label;
+mod regulation;
+mod thumbs;
+pub(crate) use objects::is_parametric;
+pub(crate) use thumbs::paint_part;
 pub mod patterns;
 /// The QuickCalc palette.
 pub mod quickcalc;
@@ -135,8 +148,84 @@ pub const DRAFTING: &[(&str, &[Tool], &[Tool])] = &[
     ),
 ];
 
+/// Tabs in Tool Sets. Network disciplines live in the Blocks palette.
+pub fn toolset_tabs() -> Vec<&'static str> {
+    ["Drafting", "Modeling"].into_iter().chain(building::TABS.iter().copied().filter(|tab| !NETWORK_TABS.contains(tab))).collect()
+}
+
+pub(crate) const NETWORK_TABS: [&str; 4] = ["HVAC", "Plumbing", "Regulation", "Electricity"];
+
+pub(crate) fn network_tools(app: &mut CadApp, ui: &mut egui::Ui, tab: &str) {
+    building::body(app, ui, tab);
+}
+
 fn command_known(id: &str) -> bool {
     cadcraft_engine::find_command(id).is_some() || crate::menus::is_ui_command(id)
+}
+
+/// How wide the column of tabs of the Tool Sets is, points.
+const TAB_COLUMN_WIDTH: f32 = 124.0;
+/// The column of icons of a panel narrower than [`NARROW_PANEL_WIDTH`], and that width.
+const TAB_COLUMN_ICONS_WIDTH: f32 = 44.0;
+const NARROW_PANEL_WIDTH: f32 = 300.0;
+
+/// A small picture for tab `name` of the Tool Sets in `r`.
+fn paint_tab_icon(p: &egui::Painter, r: Rect, name: &str, colour: Color32) {
+    let s = Stroke::new(1.4, colour);
+    let at = |x: f32, y: f32| pos2(r.left() + r.width() * x, r.top() + r.height() * y);
+    let poly = |pts: &[(f32, f32)], closed: bool| {
+        let v: Vec<egui::Pos2> = pts.iter().map(|(x, y)| at(*x, *y)).collect();
+        p.add(if closed { egui::Shape::closed_line(v, s) } else { egui::Shape::line(v, s) });
+    };
+    let dot = |x: f32, y: f32, rad: f32| {
+        p.circle_stroke(at(x, y), rad, s);
+    };
+    match name {
+        "Drafting" => {
+            poly(&[(0.1, 0.85), (0.4, 0.3), (0.65, 0.65), (0.9, 0.15)], false);
+            dot(0.1, 0.85, 1.8);
+            dot(0.9, 0.15, 1.8);
+        }
+        "Modeling" => {
+            poly(&[(0.5, 0.05), (0.92, 0.28), (0.92, 0.72), (0.5, 0.95), (0.08, 0.72), (0.08, 0.28)], true);
+            poly(&[(0.08, 0.28), (0.5, 0.5), (0.92, 0.28)], false);
+            poly(&[(0.5, 0.5), (0.5, 0.95)], false);
+        }
+        "Architecture" => {
+            poly(&[(0.08, 0.92), (0.08, 0.4), (0.5, 0.1), (0.92, 0.4), (0.92, 0.92)], true);
+            poly(&[(0.4, 0.92), (0.4, 0.6), (0.6, 0.6), (0.6, 0.92)], false);
+        }
+        "Furniture" => {
+            poly(&[(0.08, 0.35), (0.92, 0.35), (0.92, 0.85), (0.08, 0.85)], true);
+            poly(&[(0.18, 0.35), (0.18, 0.15), (0.82, 0.15), (0.82, 0.35)], false);
+            poly(&[(0.18, 0.55), (0.82, 0.55)], false);
+        }
+        "HVAC" => {
+            dot(0.5, 0.5, 2.6);
+            poly(&[(0.5, 0.05), (0.5, 0.3)], false);
+            poly(&[(0.5, 0.7), (0.5, 0.95)], false);
+            poly(&[(0.05, 0.5), (0.3, 0.5)], false);
+            poly(&[(0.7, 0.5), (0.95, 0.5)], false);
+        }
+        "Plumbing" => {
+            poly(&[(0.12, 0.35), (0.62, 0.35), (0.8, 0.5), (0.8, 0.92)], false);
+            poly(&[(0.12, 0.15), (0.12, 0.55)], false);
+            poly(&[(0.62, 0.1), (0.62, 0.35)], false);
+        }
+        "Regulation" => {
+            poly(&[(0.05, 0.9), (0.95, 0.9)], false);
+            poly(&[(0.2, 0.9), (0.2, 0.5)], false);
+            poly(&[(0.5, 0.9), (0.5, 0.25)], false);
+            poly(&[(0.8, 0.9), (0.8, 0.6)], false);
+            dot(0.2, 0.4, 1.6);
+            dot(0.5, 0.15, 1.6);
+            dot(0.8, 0.5, 1.6);
+        }
+        "Electricity" => poly(&[(0.6, 0.05), (0.2, 0.55), (0.5, 0.55), (0.4, 0.95), (0.82, 0.4), (0.52, 0.4)], true),
+        _ => {
+            p.rect_stroke(r.shrink(2.0), 1.0, s, egui::StrokeKind::Inside);
+        }
+    }
 }
 
 /// Tool Sets strip with Drafting/Modeling tabs, their command buttons and the collapse control.
@@ -145,37 +234,60 @@ pub fn toolsets(app: &mut CadApp, ui: &mut egui::Ui) {
     egui::Frame::NONE.fill(t.panel).show(ui, |ui| {
         let r = ui.max_rect();
         let p = ui.painter().clone();
-        // Tabs.
-        let tab_h = 28.0;
-        let mut x = r.left();
-        for name in ["Drafting", "Modeling"] {
-            let w = 92.0;
-            let tr = Rect::from_min_size(pos2(x, r.top()), vec2(w, tab_h));
+        // The tabs are a column on the left, each with its icon and its name; a line sets the building tabs apart from Drafting and Modeling.
+        // A panel too narrow for the names keeps the icons only; the name is in the tooltip.
+        let icons_only = r.width() < NARROW_PANEL_WIDTH;
+        let (tab_h, col_w) = (30.0, if icons_only { TAB_COLUMN_ICONS_WIDTH } else { TAB_COLUMN_WIDTH });
+        let column = Rect::from_min_max(r.min, pos2(r.left() + col_w, r.max.y));
+        p.rect_filled(column, 0.0, t.chrome);
+        let mut y = r.top() + 6.0;
+        for (i, name) in toolset_tabs().into_iter().enumerate() {
+            if i == 2 {
+                p.hline(column.x_range().shrink(10.0), y + 3.0, Stroke::new(1.0, t.border));
+                y += 8.0;
+            }
+            let tr = Rect::from_min_size(pos2(column.left(), y), vec2(col_w, tab_h));
             let active = app.ui.toolset_tab == name;
             let resp = ui.interact(tr, ui.scope_id().with(("ts", name)), Sense::click());
-            p.rect_filled(tr, 0.0, if active { t.tab_active } else { t.chrome });
-            p.text(
-                tr.center(),
-                egui::Align2::CENTER_CENTER,
-                crate::i18n::t(name),
-                egui::FontId::proportional(13.5),
-                if active { t.text } else { t.text_dim },
-            );
+            if active || resp.hovered() {
+                p.rect_filled(tr, 0.0, if active { t.tab_active } else { t.chrome_dark });
+            }
+            if active {
+                p.rect_filled(Rect::from_min_size(tr.min, vec2(3.0, tab_h)), 0.0, t.icon_accent);
+            }
+            let icon_x = if icons_only { tr.center().x } else { tr.left() + 19.0 };
+            paint_tab_icon(&p, Rect::from_center_size(pos2(icon_x, tr.center().y), vec2(17.0, 17.0)), name, t.icon_accent);
+            if !icons_only {
+                p.with_clip_rect(tr.shrink2(vec2(2.0, 0.0))).text(
+                    pos2(tr.left() + 34.0, tr.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    crate::i18n::t(name),
+                    egui::FontId::proportional(12.5),
+                    if active { t.text } else { t.text_dim },
+                );
+            }
+            let resp = resp.on_hover_text(crate::i18n::t(name));
             icons::describe_control(ui, &resp, crate::i18n::t(name), Some(active), true);
             if resp.clicked() {
                 app.ui.toolset_tab = name.into();
             }
-            x += w;
+            y += tab_h;
         }
-        p.rect_filled(Rect::from_min_max(pos2(x, r.top()), pos2(r.right(), r.top() + tab_h)), 0.0, t.chrome);
-        let cr = Rect::from_center_size(pos2(r.right() - 14.0, r.top() + tab_h / 2.0), vec2(14.0, 14.0));
+        // The strip over the tools holds the control that folds the panel.
+        let head_h = 22.0;
+        p.rect_filled(Rect::from_min_max(pos2(column.right(), r.top()), pos2(r.right(), r.top() + head_h)), 0.0, t.chrome);
+        let cr = Rect::from_center_size(pos2(r.right() - 14.0, r.top() + head_h / 2.0), vec2(14.0, 14.0));
         let cresp = ui.interact(cr, ui.scope_id().with("ts_collapse"), Sense::click());
         icons::paint(&p, cr, Icon::ChevronLeft, false);
         icons::describe_control(ui, &cresp, "Collapse Tool Sets", None, false);
         if cresp.on_hover_text(crate::tl!("Collapse Tool Sets")).clicked() {
             app.ui.show_toolsets = false;
         }
-        let body = Rect::from_min_max(pos2(r.left(), r.top() + tab_h), r.max);
+        let body = Rect::from_min_max(pos2(column.right(), r.top() + head_h), r.max);
+        if let Some(tab) = ["Architecture", "Furniture"].iter().find(|t| app.ui.toolset_tab == **t) {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| building::body(app, ui, tab));
+            return;
+        }
         let mut clicked: Option<&'static str> = None;
         let mut toggle_group = None;
         let mut tool_visible: Option<(String, bool)> = None;
@@ -373,11 +485,81 @@ pub fn right_palettes(app: &mut CadApp, ui: &mut egui::Ui) {
     });
 }
 
+/// The name for "Move Selection to New Layer": asked in place below the tool row, a free
+/// `LayerN` offered and selected, so typing replaces it. Enter moves the selection, Escape or a
+/// click elsewhere drops it; a taken or bad name keeps the field (the reason is on the command line).
+fn new_layer_field(app: &mut CadApp, ui: &mut egui::Ui, clicked: bool) {
+    let id = ui.scope_id().with("laynewsel_name");
+    // (the text, focus given)
+    let mut editing: Option<(String, bool)> = ui.data(|m| m.get_temp(id));
+    if clicked {
+        if app.session.selection().is_empty() {
+            // Nothing to move: the command says so on the command line.
+            let _ = app.run("laynewsel", json!({}));
+            editing = None;
+        } else if let Ok(d) = app.session.doc() {
+            let mut n = 1;
+            while d.layer(&format!("Layer{n}")).is_some() {
+                n += 1;
+            }
+            editing = Some((format!("Layer{n}"), false));
+        }
+    }
+    let mut commit = None;
+    if let Some((text, ready)) = editing.as_mut() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let w = ui.available_width() - 10.0;
+            let resp = ui.add_sized(
+                vec2(w, 24.0),
+                egui::TextEdit::singleline(text).id(egui::Id::unique("laynewsel_field")).hint_text(crate::tl!("New layer name")),
+            );
+            if !*ready {
+                // Focus until the field has it (the command line takes typing from a field without
+                // focus), then the offered name selected once.
+                if !resp.has_focus() {
+                    resp.request_focus();
+                } else {
+                    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), resp.id) {
+                        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                        state.cursor.set_char_range(Some(all));
+                        state.store(ui.ctx(), resp.id);
+                    }
+                    *ready = true;
+                }
+            } else if resp.lost_focus() {
+                commit = Some(ui.input(|i| i.key_pressed(egui::Key::Enter)).then(|| text.trim().to_string()));
+            }
+        });
+    }
+    match commit {
+        Some(Some(name)) if !name.is_empty() => {
+            if app.run("laynewsel", json!({ "name": name })).is_ok() {
+                editing = None;
+            } else if let Some(e) = editing.as_mut() {
+                e.1 = false;
+            }
+        }
+        Some(_) => editing = None,
+        None => {}
+    }
+    ui.data_mut(|m| match editing {
+        Some(e) => {
+            m.insert_temp(id, e);
+        }
+        None => {
+            m.remove::<(String, bool)>(id);
+        }
+    });
+}
+
 pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     section_header(ui, "Layers");
     // Layer tools row.
     let mut cmd = None;
+    let mut new_layer = None;
     ui.horizontal(|ui| {
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
@@ -396,7 +578,11 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
                 cmd = Some(c);
             }
         }
+        if icons::button(ui, Icon::LayerNewSel, 26.0, "Move Selection to New Layer", false).clicked() {
+            new_layer = Some(());
+        }
     });
+    new_layer_field(app, ui, new_layer.is_some());
     if let Some(c) = cmd {
         if c.starts_with("ui.") {
             app.start(c);
@@ -408,7 +594,9 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
     // Current layer combo.
     let Ok(d) = app.session.doc() else { return };
     let cur = d.header.str("CLAYER", "0");
-    let layers: Vec<(String, bool, bool, bool, Color)> = d.layers.iter().map(|l| (l.name.clone(), l.on, l.frozen, l.locked, l.color)).collect();
+    // By name, as the Layer Properties Manager lists them, not in the order they were made (#2858).
+    let mut layers: Vec<(String, bool, bool, bool, Color)> = d.layers.iter().map(|l| (l.name.clone(), l.on, l.frozen, l.locked, l.color)).collect();
+    layers.sort_by_key(|l| crate::layers::natural_lower(&l.0));
     let cur_info = layers.iter().find(|l| l.0.eq_ignore_ascii_case(&cur)).cloned();
     let mut set_current = None;
     let mut toggle: Option<(String, &str, bool)> = None;
@@ -454,20 +642,7 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
         });
     });
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        let w = ui.available_width() - 10.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
-        ui.painter().rect_filled(rect, 3.0, t.control);
-        ui.painter().text(
-            pos2(rect.left() + 8.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            crate::tl!("Unsaved Layer State"),
-            crate::theme::body(),
-            t.text,
-        );
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(12.0, 12.0)), Icon::ChevronDown, false);
-    });
+    crate::layersets::switcher(app, ui);
     ui.add_space(4.0);
     let label = if app.ui.show_layer_list { "Hide Layer List" } else { "Show Layer List" };
     ui.horizontal(|ui| {
@@ -512,7 +687,8 @@ pub(crate) fn layers_section(app: &mut CadApp, ui: &mut egui::Ui) {
         let _ = app.run("layer.current", json!({ "name": n }));
     }
     if let Some((n, k, v)) = toggle {
-        let _ = app.run("layer.set", json!({ "name": n, k: v }));
+        let (command, params) = crate::layers::state_action(ui.input(|i| i.modifiers.shift), &n, k, v);
+        let _ = app.run(command, params);
     }
 }
 
@@ -705,200 +881,316 @@ fn properties_header(app: &mut CadApp, ui: &mut egui::Ui) {
     }
 }
 
+/// What the palette shows for a property that differs between the selected objects.
+const VARIES: &str = "*VARIES*";
+
+/// What the palette works out from the selection, for one drawing revision and one selection.
+#[derive(Default)]
+struct SelectionValues {
+    key: u64,
+    ids: std::sync::Arc<Vec<String>>,
+    values: std::collections::HashMap<&'static str, Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The shared handle to a [`SelectionValues`], kept in `ui.data` between frames.
+#[derive(Clone, Default)]
+struct SelectionMemo(std::sync::Arc<std::sync::Mutex<SelectionValues>>);
+
+impl SelectionMemo {
+    /// The value kept under `key`, worked out by `f` the first time.
+    fn get<T: Clone + Send + Sync + 'static>(&self, key: &'static str, f: impl FnOnce() -> T) -> T {
+        let mut m = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(v) = m.values.get(key).and_then(|v| v.downcast_ref::<T>()) {
+            return v.clone();
+        }
+        let v = f();
+        m.values.insert(key, Box::new(v.clone()));
+        v
+    }
+
+    /// The selected handles as hex strings, as `properties.set` takes them.
+    fn ids(&self) -> std::sync::Arc<Vec<String>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ids.clone()
+    }
+}
+
+/// The memo for the current drawing revision and selection; `extra` holds whatever else the shown
+/// values depend on (units, angle settings).
+fn selection_memo(ui: &egui::Ui, app: &CadApp, sel: &[cadcraft_engine::doc::Handle], extra: impl std::hash::Hash) -> SelectionMemo {
+    use std::hash::{Hash, Hasher};
+    let fresh = || {
+        let ids = sel.iter().map(|h| h.hex()).collect();
+        SelectionMemo(std::sync::Arc::new(std::sync::Mutex::new(SelectionValues { ids: std::sync::Arc::new(ids), ..Default::default() })))
+    };
+    let Ok(st) = app.session.state() else { return fresh() };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (st.uid, st.revision, extra, sel).hash(&mut hasher);
+    let key = hasher.finish();
+    let id = egui::Id::unique("properties-selection-memo");
+    if let Some(memo) = ui.data(|d| d.get_temp::<SelectionMemo>(id))
+        && memo.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).key == key
+    {
+        return memo;
+    }
+    let memo = fresh();
+    memo.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).key = key;
+    ui.data_mut(|d| d.insert_temp(id, memo.clone()));
+    memo
+}
+
+/// Separates what a numeric row shows from the value it was worked out from, so that two objects
+/// whose values differ by less than the display shows still count as different. The value is
+/// compared to 12 significant digits, which keeps float noise (a length that comes out as
+/// 5.000000000000001) from reading as a difference.
+const EXACT_SEP: char = '\u{1f}';
+
+/// `shown`, tagged with the number `v` it was formatted from. Round-off next to zero (a Delta Y
+/// of 1.2e-16 on a level line) is tagged as zero, since 12 significant digits of it are noise.
+fn exact(shown: String, v: f64) -> String {
+    let v = if v.abs() < 1e-12 { 0.0 } else { v };
+    format!("{shown}{EXACT_SEP}{:.11e}", v + 0.0)
+}
+
+/// What a row shows of a value that [`exact`] tagged (a plain string is shown as it is, also one
+/// that holds the separator: only a tail that reads as the tagged number is taken off).
+fn shown_part(s: &str) -> String {
+    match s.rsplit_once(EXACT_SEP) {
+        Some((shown, tag)) if tag.parse::<f64>().is_ok() => shown.to_string(),
+        _ => s.to_string(),
+    }
+}
+
+/// The current colour row: its menu of the standard colours; returns the colour picked.
+fn current_color_row(ui: &mut egui::Ui, current: Color) -> Option<(&'static str, Value)> {
+    let mut action = None;
+    prop_row(ui, "Color", |ui| {
+        let name = if current == Color::True(Rgb(0, 0, 0)) { "Black".to_owned() } else { current.name() };
+        ui.menu_button(format!("■ {}", crate::i18n::t(&name)), |ui| {
+            for (n, c) in
+                [("ByLayer", 256), ("ByBlock", 0), ("Red", 1), ("Yellow", 2), ("Green", 3), ("Cyan", 4), ("Blue", 5), ("Magenta", 6), ("White", 7)]
+            {
+                if ui.button(crate::i18n::t(n)).clicked() {
+                    action = Some(("color", json!({ "color": c })));
+                    ui.close();
+                }
+            }
+            if ui.button(crate::tl!("Black")).clicked() {
+                action = Some(("color", json!({ "color": "#000000" })));
+                ui.close();
+            }
+        });
+    });
+    action
+}
+
+/// In the Block Editor, the edited block's name and description come first; returns the change made.
+fn block_edit_rows(app: &CadApp, d: &cadcraft_doc::Drawing, ui: &mut egui::Ui) -> Option<(&'static str, Value)> {
+    let mut action = None;
+    let edited = app.session.state().ok().and_then(|st| {
+        let be = st.block_edit.as_ref().filter(|be| !be.current)?;
+        let b = d.block(&be.name).or_else(|| be.host.doc.block(&be.name));
+        Some((be.name.clone(), b.map(|b| b.description.clone()).unwrap_or_default()))
+    });
+    if let Some((name, description)) = edited {
+        prop_row(ui, "Name", |ui| {
+            value_box(ui, &name, false, false).on_hover_text(crate::tl!("Read-only"));
+        });
+        prop_row(ui, "Description", |ui| {
+            if let Some(text) = edit_field(ui, ui.scope_id().with("block_description"), description) {
+                action = Some(("blocks.description", json!({ "description": text })));
+            }
+        });
+    }
+    action
+}
+
+/// The properties of nothing selected: the current properties new objects get; each row runs the command that sets it.
+fn current_properties(app: &mut CadApp, ui: &mut egui::Ui) {
+    let Ok(d) = app.session.doc() else { return };
+    let h = &d.header;
+    // Lengths are shown as the drawing's units say (UNITS), and read back in any format.
+    let (lu, lp) = (h.i64("LUNITS", 2), h.i64("LUPREC", 4));
+    let len = |v: f64| cadcraft_engine::units::format_distance(v, lu, lp);
+    let mut bad: Option<String> = None;
+    // Current properties for new objects; each row runs the command that sets it.
+    let layers = crate::layers::sorted_layer_names(d);
+    let linetypes: Vec<String> = d.linetypes.iter().map(|l| l.name.clone()).collect();
+    let text_styles: Vec<String> = d.text_styles.iter().map(|l| l.name.clone()).collect();
+    let dim_styles: Vec<String> = d.dim_styles.iter().map(|l| l.name.clone()).collect();
+    let ml_styles: Vec<String> = d.mleader_styles.iter().map(|l| l.name.clone()).collect();
+    let tb_styles: Vec<String> = d.table_styles.iter().map(|l| l.name.clone()).collect();
+    let mut action: Option<(&str, Value)> = None;
+    let mut act = |c: &'static str, p: Value| action = Some((c, p));
+    if let Some((c, p)) = block_edit_rows(app, d, ui) {
+        act(c, p);
+    }
+    let current_color = h.get("CECOLOR_RGB").and_then(|value| value.as_i64()).and_then(|value| u32::try_from(value).ok())
+        .map(|rgb| Color::True(Rgb::from_u32(rgb))).unwrap_or_else(|| Color::from_aci(h.i64("CECOLOR", 256) as i16));
+    if let Some((c, p)) = current_color_row(ui, current_color) {
+        act(c, p);
+    }
+    prop_row(ui, "Layer", |ui| {
+        if let Some(l) = pick_menu(ui, &h.str("CLAYER", "0"), layers) {
+            act("layer.current", json!({ "name": l }));
+        }
+    });
+    prop_row(ui, "Linetype", |ui| {
+        let items = ["ByLayer", "ByBlock"]
+            .map(String::from)
+            .into_iter()
+            .chain(linetypes.into_iter().filter(|l| !["ByLayer", "ByBlock"].contains(&l.as_str())));
+        if let Some(l) = pick_menu(ui, &h.str("CELTYPE", "ByLayer"), items) {
+            act("linetype", json!({ "current": l }));
+        }
+    });
+    prop_row(ui, "Linetype scale", |ui| {
+        if let Some(f) = number(edit_field(ui, ui.scope_id().with("cur_celtscale"), format!("{:.4}", h.f64("CELTSCALE", 1.0))), &mut bad) {
+            act("setvar", json!({ "name": "CELTSCALE", "value": f }));
+        }
+    });
+    prop_row(ui, "Lineweight", |ui| {
+        ui.menu_button(crate::i18n::t(&cadcraft_doc::Lineweight::from_dxf(h.i64("CELWEIGHT", -1) as i16).name()), |ui| {
+            for n in ["ByLayer", "ByBlock", "Default"] {
+                if ui.button(crate::i18n::t(n)).clicked() {
+                    act("lweight", json!({ "lineweight": n }));
+                    ui.close();
+                }
+            }
+            for v in cadcraft_doc::Lineweight::STANDARD {
+                if ui.button(format!("{:.2} mm", f64::from(v) / 100.0)).clicked() {
+                    act("lweight", json!({ "lineweight": f64::from(v) / 100.0 }));
+                    ui.close();
+                }
+            }
+        });
+    });
+    prop_row(ui, "Transparency", |ui| unavailable(ui, "ByLayer"));
+    prop_row(ui, "Thickness", |ui| {
+        if let Some(f) = number(edit_field(ui, ui.scope_id().with("cur_thickness"), len(h.f64("THICKNESS", 0.0))), &mut bad) {
+            act("setvar", json!({ "name": "THICKNESS", "value": f }));
+        }
+    });
+    prop_row(ui, "Text style", |ui| {
+        if let Some(n) = pick_menu(ui, &h.str("TEXTSTYLE", "Standard"), text_styles) {
+            act("style.current", json!({ "name": n }));
+        }
+    });
+    prop_row(ui, "Dimension style", |ui| {
+        if let Some(n) = pick_menu(ui, &h.str("DIMSTYLE", "Standard"), dim_styles) {
+            act("dimstyle.current", json!({ "name": n }));
+        }
+    });
+    prop_row(ui, "Multileader style", |ui| {
+        if let Some(n) = pick_menu(ui, &h.str("CMLEADERSTYLE", "Standard"), ml_styles) {
+            act("mleaderstyle", json!({ "name": n, "current": true }));
+        }
+    });
+    prop_row(ui, "Table style", |ui| {
+        if let Some(n) = pick_menu(ui, &h.str("CTABLESTYLE", "Standard"), tb_styles) {
+            act("tablestyle", json!({ "name": n, "current": true }));
+        }
+    });
+    prop_row(ui, "Annotation scale", |ui| unavailable(ui, "1:1"));
+    prop_row(ui, "Text height", |ui| {
+        if let Some(f) = number(edit_field(ui, ui.scope_id().with("cur_textsize"), len(h.f64("TEXTSIZE", 0.2))), &mut bad) {
+            act("setvar", json!({ "name": "TEXTSIZE", "value": f }));
+        }
+    });
+    // The current layout's plot style table; named tables give the current plot style.
+    let space = app.session.layout_space();
+    let layout = space.layout().and_then(|n| d.layout(n).map(|l| (n.to_string(), l.page.plot_style_table.clone())));
+    let table = layout.as_ref().and_then(|(_, t)| cadcraft_doc::plot_style_table(d, t));
+    match table.as_ref().filter(|t| !t.is_color_dependent()) {
+        Some(t) => prop_row(ui, "Plot style", |ui| {
+            let items = ["ByLayer", "ByBlock"].map(String::from).into_iter().chain(t.styles.iter().map(|s| s.name.clone()));
+            if let Some(n) = pick_menu(ui, &h.str("CPLOTSTYLE", "ByLayer"), items) {
+                act("plotstyle", json!({ "name": n }));
+            }
+        }),
+        None => prop_row(ui, "Plot style", |ui| read_only(ui, "ByColor")),
+    }
+    match &layout {
+        Some((name, current)) => prop_row(ui, "Plot style table", |ui| {
+            let shown = if current.trim().is_empty() { "None".to_string() } else { current.clone() };
+            let items = std::iter::once("None".to_string()).chain(cadcraft_doc::plot_style_table_names(d));
+            if let Some(n) = pick_menu(ui, &shown, items) {
+                act("pagesetup", json!({ "layout": name, "plotStyleTable": n }));
+            }
+        }),
+        None => prop_row(ui, "Plot style table", |ui| unavailable(ui, "None")),
+    }
+    let attached = layout.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| "Model".into());
+    prop_row(ui, "Plot style attached to", |ui| read_only(ui, &attached));
+    let kind = match &table {
+        Some(t) if t.is_color_dependent() => "Color-dependent",
+        Some(_) => "Named",
+        None => "Not available",
+    };
+    prop_row(ui, "Plot table type", |ui| read_only(ui, kind));
+    if let Some((c, p)) = action {
+        let _ = app.run(c, p);
+    }
+    report_bad(app, bad);
+}
+
 /// Properties palette: the selection's common properties, or the current defaults when nothing is selected; formats lengths per drawing units and dispatches setter commands.
 pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     properties_header(app, ui);
     let sel = app.session.selection();
+    let uid = app.session.state().ok().map(|st| st.uid);
     let Ok(d) = app.session.doc() else { return };
     ui.add_space(4.0);
     let h = &d.header;
     // Lengths are shown as the drawing's units say (UNITS), and read back in any format.
     let (lu, lp) = (h.i64("LUNITS", 2), h.i64("LUPREC", 4));
     let len = |v: f64| cadcraft_engine::units::format_distance(v, lu, lp);
+    let lenx = |v: f64| exact(len(v), v);
     let mut bad: Option<String> = None;
     if sel.is_empty() {
-        // Current properties for new objects; each row runs the command that sets it.
-        let layers: Vec<String> = d.layers.iter().map(|l| l.name.clone()).collect();
-        let linetypes: Vec<String> = d.linetypes.iter().map(|l| l.name.clone()).collect();
-        let text_styles: Vec<String> = d.text_styles.iter().map(|l| l.name.clone()).collect();
-        let dim_styles: Vec<String> = d.dim_styles.iter().map(|l| l.name.clone()).collect();
-        let ml_styles: Vec<String> = d.mleader_styles.iter().map(|l| l.name.clone()).collect();
-        let tb_styles: Vec<String> = d.table_styles.iter().map(|l| l.name.clone()).collect();
-        let mut action: Option<(&str, Value)> = None;
-        let mut act = |c: &'static str, p: Value| action = Some((c, p));
-        // In the Block Editor, the edited block's name and description come first.
-        let edited = app.session.state().ok().and_then(|st| {
-            let be = st.block_edit.as_ref().filter(|be| !be.current)?;
-            let b = d.block(&be.name).or_else(|| be.host.doc.block(&be.name));
-            Some((be.name.clone(), b.map(|b| b.description.clone()).unwrap_or_default()))
-        });
-        if let Some((name, description)) = edited {
-            prop_row(ui, "Name", |ui| {
-                value_box(ui, &name, false, false).on_hover_text(crate::tl!("Read-only"));
-            });
-            prop_row(ui, "Description", |ui| {
-                if let Some(text) = edit_field(ui, ui.scope_id().with("block_description"), description) {
-                    act("blocks.description", json!({ "description": text }));
-                }
-            });
-        }
-        prop_row(ui, "Color", |ui| {
-            ui.menu_button(format!("■ {}", crate::i18n::t(&Color::from_aci(h.i64("CECOLOR", 256) as i16).name())), |ui| {
-                for (n, c) in [
-                    ("ByLayer", 256),
-                    ("ByBlock", 0),
-                    ("Red", 1),
-                    ("Yellow", 2),
-                    ("Green", 3),
-                    ("Cyan", 4),
-                    ("Blue", 5),
-                    ("Magenta", 6),
-                    ("White", 7),
-                ] {
-                    if ui.button(crate::i18n::t(n)).clicked() {
-                        act("color", json!({ "color": c }));
-                        ui.close();
-                    }
-                }
-            });
-        });
-        prop_row(ui, "Layer", |ui| {
-            if let Some(l) = pick_menu(ui, &h.str("CLAYER", "0"), layers) {
-                act("layer.current", json!({ "name": l }));
-            }
-        });
-        prop_row(ui, "Linetype", |ui| {
-            let items = ["ByLayer", "ByBlock"]
-                .map(String::from)
-                .into_iter()
-                .chain(linetypes.into_iter().filter(|l| !["ByLayer", "ByBlock"].contains(&l.as_str())));
-            if let Some(l) = pick_menu(ui, &h.str("CELTYPE", "ByLayer"), items) {
-                act("linetype", json!({ "current": l }));
-            }
-        });
-        prop_row(ui, "Linetype scale", |ui| {
-            if let Some(f) = number(edit_field(ui, ui.scope_id().with("cur_celtscale"), format!("{:.4}", h.f64("CELTSCALE", 1.0))), &mut bad) {
-                act("setvar", json!({ "name": "CELTSCALE", "value": f }));
-            }
-        });
-        prop_row(ui, "Lineweight", |ui| {
-            ui.menu_button(crate::i18n::t(&cadcraft_doc::Lineweight::from_dxf(h.i64("CELWEIGHT", -1) as i16).name()), |ui| {
-                for n in ["ByLayer", "ByBlock", "Default"] {
-                    if ui.button(crate::i18n::t(n)).clicked() {
-                        act("lweight", json!({ "lineweight": n }));
-                        ui.close();
-                    }
-                }
-                for v in cadcraft_doc::Lineweight::STANDARD {
-                    if ui.button(format!("{:.2} mm", f64::from(v) / 100.0)).clicked() {
-                        act("lweight", json!({ "lineweight": f64::from(v) / 100.0 }));
-                        ui.close();
-                    }
-                }
-            });
-        });
-        prop_row(ui, "Transparency", |ui| unavailable(ui, "ByLayer"));
-        prop_row(ui, "Thickness", |ui| {
-            if let Some(f) = number(edit_field(ui, ui.scope_id().with("cur_thickness"), len(h.f64("THICKNESS", 0.0))), &mut bad) {
-                act("setvar", json!({ "name": "THICKNESS", "value": f }));
-            }
-        });
-        prop_row(ui, "Text style", |ui| {
-            if let Some(n) = pick_menu(ui, &h.str("TEXTSTYLE", "Standard"), text_styles) {
-                act("style.current", json!({ "name": n }));
-            }
-        });
-        prop_row(ui, "Dimension style", |ui| {
-            if let Some(n) = pick_menu(ui, &h.str("DIMSTYLE", "Standard"), dim_styles) {
-                act("dimstyle.current", json!({ "name": n }));
-            }
-        });
-        prop_row(ui, "Multileader style", |ui| {
-            if let Some(n) = pick_menu(ui, &h.str("CMLEADERSTYLE", "Standard"), ml_styles) {
-                act("mleaderstyle", json!({ "name": n, "current": true }));
-            }
-        });
-        prop_row(ui, "Table style", |ui| {
-            if let Some(n) = pick_menu(ui, &h.str("CTABLESTYLE", "Standard"), tb_styles) {
-                act("tablestyle", json!({ "name": n, "current": true }));
-            }
-        });
-        prop_row(ui, "Annotation scale", |ui| unavailable(ui, "1:1"));
-        prop_row(ui, "Text height", |ui| {
-            if let Some(f) = number(edit_field(ui, ui.scope_id().with("cur_textsize"), len(h.f64("TEXTSIZE", 0.2))), &mut bad) {
-                act("setvar", json!({ "name": "TEXTSIZE", "value": f }));
-            }
-        });
-        // The current layout's plot style table; named tables give the current plot style.
-        let space = app.session.layout_space();
-        let layout = space.layout().and_then(|n| d.layout(n).map(|l| (n.to_string(), l.page.plot_style_table.clone())));
-        let table = layout.as_ref().and_then(|(_, t)| cadcraft_doc::plot_style_table(d, t));
-        match table.as_ref().filter(|t| !t.is_color_dependent()) {
-            Some(t) => prop_row(ui, "Plot style", |ui| {
-                let items = ["ByLayer", "ByBlock"].map(String::from).into_iter().chain(t.styles.iter().map(|s| s.name.clone()));
-                if let Some(n) = pick_menu(ui, &h.str("CPLOTSTYLE", "ByLayer"), items) {
-                    act("plotstyle", json!({ "name": n }));
-                }
-            }),
-            None => prop_row(ui, "Plot style", |ui| read_only(ui, "ByColor")),
-        }
-        match &layout {
-            Some((name, current)) => prop_row(ui, "Plot style table", |ui| {
-                let shown = if current.trim().is_empty() { "None".to_string() } else { current.clone() };
-                let items = std::iter::once("None".to_string()).chain(cadcraft_doc::plot_style_table_names(d));
-                if let Some(n) = pick_menu(ui, &shown, items) {
-                    act("pagesetup", json!({ "layout": name, "plotStyleTable": n }));
-                }
-            }),
-            None => prop_row(ui, "Plot style table", |ui| unavailable(ui, "None")),
-        }
-        let attached = layout.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| "Model".into());
-        prop_row(ui, "Plot style attached to", |ui| read_only(ui, &attached));
-        let kind = match &table {
-            Some(t) if t.is_color_dependent() => "Color-dependent",
-            Some(_) => "Named",
-            None => "Not available",
-        };
-        prop_row(ui, "Plot table type", |ui| read_only(ui, kind));
-        if let Some((c, p)) = action {
-            let _ = app.run(c, p);
-        }
-        report_bad(app, bad);
+        current_properties(app, ui);
         return;
     }
     // Selected objects: common + geometry for a single object.
     let first = sel.first().and_then(|h| d.entity(*h)).map(|e| (**e).clone());
     let Some(e) = first else { return };
-    let same = |f: &dyn Fn(&cadcraft_doc::Entity) -> String| -> String {
-        let vals: Vec<String> = sel.iter().filter_map(|h| d.entity(*h)).map(|e| f(e)).collect();
-        match vals.first() {
-            Some(v0) if vals.iter().all(|v| v == v0) => v0.clone(),
-            _ => "*VARIES*".into(),
-        }
+    // What the palette works out from the selection is kept while the drawing and the selection
+    // stay as they are: with thousands of objects selected, redoing it every frame is slow.
+    let memo =
+        selection_memo(ui, app, &sel, (lu, lp, app.session.angle_settings().shown(0.0).to_bits(), app.session.angle_settings().shown(1.0).to_bits()));
+    let same = |key: &'static str, f: &dyn Fn(&cadcraft_doc::Entity) -> String| -> String {
+        memo.get(key, || {
+            let vals: Vec<String> = sel.iter().filter_map(|h| d.entity(*h)).map(|e| f(e)).collect();
+            match vals.first() {
+                Some(v0) if vals.iter().all(|v| v == v0) => v0.clone(),
+                _ => VARIES.into(),
+            }
+        })
     };
-    let selected_color = Some(e.common.color).filter(|c| sel.iter().filter_map(|h| d.entity(*h)).all(|e| e.common.color == *c));
-    let color = selected_color.map_or_else(|| "*VARIES*".into(), Color::name);
+    let selected_color = memo.get("color", || Some(e.common.color).filter(|c| sel.iter().filter_map(|h| d.entity(*h)).all(|e| e.common.color == *c)));
+    let color = selected_color.map_or_else(|| VARIES.into(), Color::name);
     let effective_color = |e: &cadcraft_doc::Entity| {
         let layer = d.layer(&e.common.layer).map_or(Color::WHITE, |l| l.color);
         e.common.color.resolve(layer, Color::WHITE)
     };
-    let resolved_color = sel
-        .first()
-        .and_then(|h| d.entity(*h))
-        .map(|e| effective_color(e))
-        .filter(|c| sel.iter().filter_map(|h| d.entity(*h)).all(|e| effective_color(e) == *c))
-        .unwrap_or(Rgb(255, 255, 255));
-    let layer = same(&|e| e.common.layer.clone());
-    let linetype = same(&|e| e.common.linetype.clone());
-    let lts = same(&|e| format!("{:.4}", e.common.ltscale));
-    let lw = same(&|e| e.common.lineweight.name());
-    let tr = same(&|e| e.common.transparency.name());
-    let layers: Vec<String> = d.layers.iter().map(|l| l.name.clone()).collect();
+    let resolved_color = memo.get("resolved color", || {
+        sel.first()
+            .and_then(|h| d.entity(*h))
+            .map(|e| effective_color(e))
+            .filter(|c| sel.iter().filter_map(|h| d.entity(*h)).all(|e| effective_color(e) == *c))
+            .unwrap_or(Rgb(255, 255, 255))
+    });
+    let layer = same("layer", &|e| e.common.layer.clone());
+    let linetype = same("linetype", &|e| e.common.linetype.clone());
+    let lts = same("ltscale", &|e| format!("{:.4}", e.common.ltscale));
+    let lw = same("lineweight", &|e| e.common.lineweight.name());
+    let tr = same("transparency", &|e| e.common.transparency.name());
+    let layers = crate::layers::sorted_layer_names(d);
     let linetypes: Vec<String> = d.linetypes.iter().map(|l| l.name.clone()).collect();
-    let ids: Vec<String> = sel.iter().map(|h| h.hex()).collect();
+    let ids = &*memo.ids();
     let mut set: Option<Value> = None;
     let mut custom_set: Option<Value> = None;
+    let mut att_set: Option<Value> = None;
     let group = |ui: &mut egui::Ui, title: &str| {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
         ui.painter().rect_filled(r.shrink2(vec2(6.0, 1.0)), 2.0, t.chrome_dark);
@@ -909,7 +1201,7 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
         let width = (ui.available_width() - 10.0).max(0.0);
         if let Some(c) = crate::layers::color_button_resolved(
             ui,
-            egui::Id::unique(("properties_color", &ids)),
+            egui::Id::unique(("properties_color", ids)),
             selected_color.unwrap_or(Color::ByLayer),
             resolved_color,
             &color,
@@ -945,7 +1237,7 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
         });
     });
     prop_row(ui, "Linetype scale", |ui| {
-        if let Some(f) = number(edit_field(ui, ui.scope_id().with(("lts", &ids)), lts.clone()), &mut bad) {
+        if let Some(f) = number(edit_field(ui, ui.scope_id().with(("lts", ids)), lts.clone()), &mut bad) {
             set = Some(json!({ "handles": ids, "ltscale": f }));
         }
     });
@@ -975,7 +1267,7 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
             }
             ui.separator();
             // A fixed percentage, committed when the drag or edit ends.
-            let tid = egui::Id::unique(("prop_tr", &ids));
+            let tid = egui::Id::unique(("prop_tr", ids));
             let cur = tr.parse::<u8>().ok();
             let mut pct = ui.data_mut(|d| d.get_temp::<u8>(tid)).or(cur).unwrap_or(0);
             ui.horizontal(|ui| {
@@ -993,37 +1285,44 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
             });
         });
     });
-    if sel.len() == 1 {
+    let real = |v: f64| format!("{v:.4}");
+    let realx = |v: f64| exact(real(v), v);
+    // Rotations show as the drawing measures directions (ANGBASE, ANGDIR).
+    let angles = app.session.angle_settings();
+    let num = |ui: &mut egui::Ui, label: &str, key: &str, shown: String, set: &mut Option<Value>, bad: &mut Option<String>, ids: &Vec<String>| {
+        prop_row(ui, label, |ui| {
+            if let Some(f) = number(edit_field(ui, ui.scope_id().with((key, ids)), shown), bad) {
+                *set = Some(json!({ "handles": ids, key: f }));
+            }
+        });
+    };
+    // Walls (and the other parametric objects) show their own parameters first.
+    let object_action = objects::section(ui, d, &sel, &len, &mut bad);
+    // Text, mtext and dimensions: the rows the engine describes, for one or many of them.
+    let desc = described::described(ui, app, &sel);
+    let mut edit: Option<described::Edit> = None;
+    let drawn = desc.as_ref().is_some_and(|desc| described::groups(ui, d, desc, ids, &mut edit, &mut bad));
+    if !drawn && sel.len() == 1 {
         group(ui, "Geometry");
-        let real = |v: f64| format!("{v:.4}");
-        // Rotations show as the drawing measures directions (ANGBASE, ANGDIR).
-        let angles = app.session.angle_settings();
-        let num = |ui: &mut egui::Ui, label: &str, key: &str, shown: String, set: &mut Option<Value>, bad: &mut Option<String>, ids: &Vec<String>| {
-            prop_row(ui, label, |ui| {
-                if let Some(f) = number(edit_field(ui, ui.scope_id().with((key, ids)), shown), bad) {
-                    *set = Some(json!({ "handles": ids, key: f }));
-                }
-            });
-        };
         match &e.kind {
             EntityKind::Line(l) => {
                 prop_row(ui, "Start X", |ui| {
-                    if let Some(f) = number(edit_field(ui, ui.scope_id().with(("sx", &ids)), len(l.a.x)), &mut bad) {
+                    if let Some(f) = number(edit_field(ui, ui.scope_id().with(("sx", ids)), len(l.a.x)), &mut bad) {
                         set = Some(json!({ "handles": ids, "start": [f, l.a.y] }));
                     }
                 });
                 prop_row(ui, "Start Y", |ui| {
-                    if let Some(f) = number(edit_field(ui, ui.scope_id().with(("sy", &ids)), len(l.a.y)), &mut bad) {
+                    if let Some(f) = number(edit_field(ui, ui.scope_id().with(("sy", ids)), len(l.a.y)), &mut bad) {
                         set = Some(json!({ "handles": ids, "start": [l.a.x, f] }));
                     }
                 });
                 prop_row(ui, "End X", |ui| {
-                    if let Some(f) = number(edit_field(ui, ui.scope_id().with(("ex", &ids)), len(l.b.x)), &mut bad) {
+                    if let Some(f) = number(edit_field(ui, ui.scope_id().with(("ex", ids)), len(l.b.x)), &mut bad) {
                         set = Some(json!({ "handles": ids, "end": [f, l.b.y] }));
                     }
                 });
                 prop_row(ui, "End Y", |ui| {
-                    if let Some(f) = number(edit_field(ui, ui.scope_id().with(("ey", &ids)), len(l.b.y)), &mut bad) {
+                    if let Some(f) = number(edit_field(ui, ui.scope_id().with(("ey", ids)), len(l.b.y)), &mut bad) {
                         set = Some(json!({ "handles": ids, "end": [l.b.x, f] }));
                     }
                 });
@@ -1031,16 +1330,16 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                 prop_row(ui, "Delta X", |ui| read_only(ui, &len(dlt.x)));
                 prop_row(ui, "Delta Y", |ui| read_only(ui, &len(dlt.y)));
                 // Length and angle keep the start point and move the end point.
-                num(ui, "Length", "length", len(dlt.len()), &mut set, &mut bad, &ids);
-                num(ui, "Angle", "angle", real(dlt.angle().to_degrees()), &mut set, &mut bad, &ids);
+                num(ui, "Length", "length", len(dlt.len()), &mut set, &mut bad, ids);
+                num(ui, "Angle", "angle", real(dlt.angle().to_degrees()), &mut set, &mut bad, ids);
             }
             EntityKind::Circle(c) => {
-                num(ui, "Center X", "cx", len(c.center.x), &mut set, &mut bad, &ids);
-                num(ui, "Center Y", "cy", len(c.center.y), &mut set, &mut bad, &ids);
-                num(ui, "Radius", "radius", len(c.radius), &mut set, &mut bad, &ids);
-                num(ui, "Diameter", "diameter", len(c.radius * 2.0), &mut set, &mut bad, &ids);
-                num(ui, "Circumference", "circumference", len(c.radius * std::f64::consts::TAU), &mut set, &mut bad, &ids);
-                num(ui, "Area", "area", real(c.radius * c.radius * std::f64::consts::PI), &mut set, &mut bad, &ids);
+                num(ui, "Center X", "cx", len(c.center.x), &mut set, &mut bad, ids);
+                num(ui, "Center Y", "cy", len(c.center.y), &mut set, &mut bad, ids);
+                num(ui, "Radius", "radius", len(c.radius), &mut set, &mut bad, ids);
+                num(ui, "Diameter", "diameter", len(c.radius * 2.0), &mut set, &mut bad, ids);
+                num(ui, "Circumference", "circumference", len(c.radius * std::f64::consts::TAU), &mut set, &mut bad, ids);
+                num(ui, "Area", "area", real(c.radius * c.radius * std::f64::consts::PI), &mut set, &mut bad, ids);
                 if let Some(v) = &mut set
                     && let Some(o) = v.as_object_mut()
                 {
@@ -1053,31 +1352,23 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                 }
             }
             EntityKind::Arc(a) => {
-                num(ui, "Radius", "radius", len(a.radius), &mut set, &mut bad, &ids);
-                num(ui, "Start angle", "startAngle", real(a.start.to_degrees()), &mut set, &mut bad, &ids);
-                num(ui, "End angle", "endAngle", real(a.end.to_degrees()), &mut set, &mut bad, &ids);
+                num(ui, "Radius", "radius", len(a.radius), &mut set, &mut bad, ids);
+                num(ui, "Start angle", "startAngle", real(a.start.to_degrees()), &mut set, &mut bad, ids);
+                num(ui, "End angle", "endAngle", real(a.end.to_degrees()), &mut set, &mut bad, ids);
             }
-            EntityKind::Text(tx) => {
-                prop_row(ui, "Contents", |ui| {
-                    if let Some(s) = edit_field(ui, ui.scope_id().with(("txt", &ids)), tx.value.clone()) {
-                        set = Some(json!({ "handles": ids, "text": s }));
-                    }
-                });
-                num(ui, "Height", "height", len(tx.height), &mut set, &mut bad, &ids);
-                num(ui, "Rotation", "rotation", real(angles.shown(tx.rotation).to_degrees()), &mut set, &mut bad, &ids);
-                num(ui, "Width factor", "widthFactor", real(tx.width_factor), &mut set, &mut bad, &ids);
-            }
-            EntityKind::MText(tx) => {
-                prop_row(ui, "Contents", |ui| {
-                    if let Some(s) = edit_field(ui, ui.scope_id().with(("mtxt", &ids)), tx.contents.clone()) {
-                        set = Some(json!({ "handles": ids, "text": s }));
-                    }
-                });
-                num(ui, "Text height", "height", len(tx.height), &mut set, &mut bad, &ids);
-                num(ui, "Defined width", "width", len(tx.width), &mut set, &mut bad, &ids);
+            // A multileader's text (#1081): it had no field, so it couldn't be changed.
+            EntityKind::MLeader(ml) => {
+                if let Some(tx) = &ml.text {
+                    prop_row(ui, "Contents", |ui| {
+                        if let Some(s) = edit_field(ui, ui.scope_id().with(("mltxt", &ids)), tx.contents.clone()) {
+                            set = Some(json!({ "handles": ids, "text": s }));
+                        }
+                    });
+                    num(ui, "Text height", "height", len(tx.height), &mut set, &mut bad, ids);
+                }
             }
             EntityKind::LwPolyline(pl) => {
-                num(ui, "Global width", "width", len(pl.const_width), &mut set, &mut bad, &ids);
+                num(ui, "Global width", "width", len(pl.const_width), &mut set, &mut bad, ids);
                 let g = cadcraft_geom::Polyline { vertices: pl.vertices.clone(), closed: pl.closed };
                 prop_row(ui, "Length", |ui| read_only(ui, &len(g.len())));
                 if pl.closed {
@@ -1100,32 +1391,8 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                         }
                     });
                 });
-                num(ui, "Scale", "scale", real(hh.scale), &mut set, &mut bad, &ids);
-                num(ui, "Angle", "angle", real(hh.angle.to_degrees()), &mut set, &mut bad, &ids);
-            }
-            EntityKind::Dimension(dm) => {
-                prop_row(ui, "Text override", |ui| {
-                    if let Some(s) = edit_field(ui, ui.scope_id().with(("dimtxt", &ids)), dm.text.clone()) {
-                        set = Some(json!({ "handles": ids, "textOverride": s }));
-                    }
-                });
-                prop_row(ui, "Dim style", |ui| {
-                    if let Some(n) = pick_menu(ui, &dm.style, d.dim_styles.iter().map(|st| st.name.clone())) {
-                        set = Some(json!({ "handles": ids, "dimStyle": n }));
-                    }
-                });
-                // The style's values with this dimension's own overrides; editing one overrides
-                // it for the selected dimensions, as AutoCAD's Properties palette does.
-                let st = d.dim_style(&dm.style).cloned().unwrap_or_default().with_overrides(&dm.overrides);
-                num(ui, "Text height", "textHeight", len(st.text_height), &mut set, &mut bad, &ids);
-                num(ui, "Arrow size", "arrowSize", len(st.arrow_size), &mut set, &mut bad, &ids);
-                num(ui, "Dim scale overall", "dimScale", real(st.scale), &mut set, &mut bad, &ids);
-                prop_row(ui, "Precision", |ui| {
-                    let cur = st.decimals.to_string();
-                    if let Some(n) = pick_menu(ui, &cur, (0..=8).map(|n: u8| n.to_string())).and_then(|n| n.parse::<u8>().ok()) {
-                        set = Some(json!({ "handles": ids, "precision": n }));
-                    }
-                });
+                num(ui, "Scale", "scale", real(hh.scale), &mut set, &mut bad, ids);
+                num(ui, "Angle", "angle", real(hh.angle.to_degrees()), &mut set, &mut bad, ids);
             }
             EntityKind::Insert(i) => {
                 // A dynamic block reference shows its dynamic block's name, not its anonymous
@@ -1136,8 +1403,8 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                 prop_row(ui, "Position X", |ui| read_only(ui, &len(i.insert.x)));
                 prop_row(ui, "Position Y", |ui| read_only(ui, &len(i.insert.y)));
                 prop_row(ui, "Position Z", |ui| read_only(ui, &len(i.insert.z)));
-                num(ui, "Rotation", "rotation", real(angles.shown(i.rotation).to_degrees()), &mut set, &mut bad, &ids);
-                num(ui, "Scale", "scale", real(i.scale.x), &mut set, &mut bad, &ids);
+                num(ui, "Rotation", "rotation", real(angles.shown(i.rotation).to_degrees()), &mut set, &mut bad, ids);
+                num(ui, "Scale", "scale", real(i.scale.x), &mut set, &mut bad, ids);
                 if let Some((_, props)) = custom.filter(|(_, p)| !p.is_empty()) {
                     group(ui, "Custom");
                     for p in &props {
@@ -1156,6 +1423,254 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                         });
                     }
                 }
+                let atts = cadcraft_engine::attributes(d, e.handle);
+                if !atts.is_empty() {
+                    group(ui, "Attributes");
+                    for (i, a) in atts.iter().enumerate() {
+                        prop_row(ui, &a.tag, |ui| {
+                            // The buffer is the drawing's too: handles repeat across drawings, and a
+                            // pending value must not follow a tab switch.
+                            // A value with line breaks is edited in the Edit Attributes dialog;
+                            // a single-line field would join its lines.
+                            if !a.editable || a.value.contains('\n') {
+                                let r = value_box(ui, &a.value.replace('\n', " "), false, false);
+                                r.on_hover_text(if a.editable {
+                                    crate::tl!("Multiline: edit it with Edit Attributes")
+                                } else {
+                                    crate::tl!("Constant")
+                                });
+                            } else if let Some(v) = edit_field(ui, ui.scope_id().with(("attval", uid, e.handle, i)), a.value.clone()) {
+                                // By place: another attribute may share the tag.
+                                att_set = Some(json!({ "handle": e.handle.hex(), "at": { i.to_string(): v } }));
+                            }
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else if !drawn
+        && let Some(dims) = sel
+            .iter()
+            .map(|h| match d.entity(*h).map(|e| &e.kind) {
+                Some(EntityKind::Dimension(dm)) => Some(dm),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+    {
+        // Several dimensions: every property of one dimension, `*VARIES*` where they differ; an
+        // edit applies to all of them.
+        group(ui, "Geometry");
+        let shared = |key: &'static str, f: &dyn Fn(&cadcraft_doc::Dimension, &cadcraft_doc::DimStyle) -> String| -> String {
+            memo.get(key, || {
+                let vals: Vec<String> = dims
+                    .iter()
+                    .map(|dm| {
+                        let st = d.dim_style(&dm.style).cloned().unwrap_or_default().with_overrides(&dm.overrides);
+                        f(dm, &st)
+                    })
+                    .collect();
+                match vals.first() {
+                    Some(v0) if vals.iter().all(|v| v == v0) => shown_part(v0),
+                    _ => VARIES.into(),
+                }
+            })
+        };
+        let text = shared("dim.text", &|dm, _| dm.text.clone());
+        prop_row(ui, "Text override", |ui| {
+            if let Some(s) = edit_field(ui, ui.scope_id().with(("dimtxt", ids)), text.clone()) {
+                set = Some(json!({ "handles": ids, "textOverride": s }));
+            }
+        });
+        let style = shared("dim.style", &|dm, _| dm.style.clone());
+        prop_row(ui, "Dim style", |ui| {
+            if let Some(n) = pick_menu(ui, &style, d.dim_styles.iter().map(|st| st.name.clone())) {
+                set = Some(json!({ "handles": ids, "dimStyle": n }));
+            }
+        });
+        let numbers = [
+            ("Text height", "textHeight", shared("dim.text_height", &|_, st| lenx(st.text_height))),
+            ("Arrow size", "arrowSize", shared("dim.arrow_size", &|_, st| lenx(st.arrow_size))),
+            ("Dim scale overall", "dimScale", shared("dim.scale", &|_, st| realx(st.scale))),
+        ];
+        for (label, key, shown) in numbers {
+            prop_row(ui, label, |ui| {
+                if let Some(f) = number(edit_field(ui, ui.scope_id().with((key, ids)), shown), &mut bad) {
+                    set = Some(json!({ "handles": ids, key: f }));
+                }
+            });
+        }
+        let precision = shared("dim.precision", &|_, st| st.decimals.to_string());
+        prop_row(ui, "Precision", |ui| {
+            if let Some(n) = pick_menu(ui, &precision, (0..=8).map(|n: u8| n.to_string())).and_then(|n| n.parse::<u8>().ok()) {
+                set = Some(json!({ "handles": ids, "precision": n }));
+            }
+        });
+    } else if !drawn && sel.iter().filter_map(|h| d.entity(*h)).all(|x| std::mem::discriminant(&x.kind) == std::mem::discriminant(&e.kind)) {
+        // Several objects of one type: the properties of one object, `*VARIES*` where they differ.
+        // Edits apply to all of them; positions are shown but stay read-only, since typing one
+        // would move every object to the same place.
+        group(ui, "Geometry");
+        let shared = |key: &'static str, f: &dyn Fn(&EntityKind) -> Option<String>| -> String {
+            memo.get(key, || {
+                let vals: Vec<Option<String>> = sel.iter().filter_map(|h| d.entity(*h)).map(|x| f(&x.kind)).collect();
+                match vals.first() {
+                    Some(Some(v0)) if vals.iter().all(|v| v.as_ref() == Some(v0)) => shown_part(v0),
+                    _ => VARIES.into(),
+                }
+            })
+        };
+        let deg = |v: f64| real(angles.shown(v).to_degrees());
+        let degx = |v: f64| exact(deg(v), angles.shown(v).to_degrees());
+        match &e.kind {
+            EntityKind::Line(_) => {
+                let line = |k: &EntityKind| if let EntityKind::Line(l) = k { Some(l.clone()) } else { None };
+                for (label, value) in [
+                    ("Start X", shared("line.ax", &|k| line(k).map(|l| lenx(l.a.x)))),
+                    ("Start Y", shared("line.ay", &|k| line(k).map(|l| lenx(l.a.y)))),
+                    ("End X", shared("line.bx", &|k| line(k).map(|l| lenx(l.b.x)))),
+                    ("End Y", shared("line.by", &|k| line(k).map(|l| lenx(l.b.y)))),
+                    ("Delta X", shared("line.dx", &|k| line(k).map(|l| lenx(l.b.x - l.a.x)))),
+                    ("Delta Y", shared("line.dy", &|k| line(k).map(|l| lenx(l.b.y - l.a.y)))),
+                ] {
+                    prop_row(ui, label, |ui| read_only(ui, &value));
+                }
+                num(ui, "Length", "length", shared("line.length", &|k| line(k).map(|l| lenx((l.b.xy() - l.a.xy()).len()))), &mut set, &mut bad, ids);
+                num(
+                    ui,
+                    "Angle",
+                    "angle",
+                    shared("line.angle", &|k| line(k).map(|l| realx((l.b.xy() - l.a.xy()).angle().to_degrees()))),
+                    &mut set,
+                    &mut bad,
+                    ids,
+                );
+            }
+            EntityKind::Circle(_) => {
+                let circle = |k: &EntityKind| if let EntityKind::Circle(c) = k { Some(c.clone()) } else { None };
+                prop_row(ui, "Center X", |ui| read_only(ui, &shared("circle.cx", &|k| circle(k).map(|c| lenx(c.center.x)))));
+                prop_row(ui, "Center Y", |ui| read_only(ui, &shared("circle.cy", &|k| circle(k).map(|c| lenx(c.center.y)))));
+                num(ui, "Radius", "radius", shared("circle.radius", &|k| circle(k).map(|c| lenx(c.radius))), &mut set, &mut bad, ids);
+                num(ui, "Diameter", "diameter", shared("circle.diameter", &|k| circle(k).map(|c| lenx(c.radius * 2.0))), &mut set, &mut bad, ids);
+                num(
+                    ui,
+                    "Circumference",
+                    "circumference",
+                    shared("circle.circumference", &|k| circle(k).map(|c| lenx(c.radius * std::f64::consts::TAU))),
+                    &mut set,
+                    &mut bad,
+                    ids,
+                );
+                num(
+                    ui,
+                    "Area",
+                    "area",
+                    shared("circle.area", &|k| circle(k).map(|c| realx(c.radius * c.radius * std::f64::consts::PI))),
+                    &mut set,
+                    &mut bad,
+                    ids,
+                );
+            }
+            EntityKind::Arc(_) => {
+                let arc = |k: &EntityKind| if let EntityKind::Arc(a) = k { Some(a.clone()) } else { None };
+                num(ui, "Radius", "radius", shared("arc.radius", &|k| arc(k).map(|a| lenx(a.radius))), &mut set, &mut bad, ids);
+                num(ui, "Start angle", "startAngle", shared("arc.start", &|k| arc(k).map(|a| realx(a.start.to_degrees()))), &mut set, &mut bad, ids);
+                num(ui, "End angle", "endAngle", shared("arc.end", &|k| arc(k).map(|a| realx(a.end.to_degrees()))), &mut set, &mut bad, ids);
+            }
+            EntityKind::Text(_) => {
+                let contents = shared("text.value", &|k| if let EntityKind::Text(t) = k { Some(t.value.clone()) } else { None });
+                prop_row(ui, "Contents", |ui| {
+                    if let Some(s) = edit_field(ui, ui.scope_id().with(("txt", ids)), contents.clone()) {
+                        set = Some(json!({ "handles": ids, "text": s }));
+                    }
+                });
+                let height = shared("text.height", &|k| if let EntityKind::Text(t) = k { Some(lenx(t.height)) } else { None });
+                num(ui, "Height", "height", height, &mut set, &mut bad, ids);
+                let rotation = shared("text.rotation", &|k| if let EntityKind::Text(t) = k { Some(degx(t.rotation)) } else { None });
+                num(ui, "Rotation", "rotation", rotation, &mut set, &mut bad, ids);
+                let width_factor = shared("text.width_factor", &|k| if let EntityKind::Text(t) = k { Some(realx(t.width_factor)) } else { None });
+                num(ui, "Width factor", "widthFactor", width_factor, &mut set, &mut bad, ids);
+            }
+            EntityKind::MText(_) => {
+                let contents = shared("mtext.contents", &|k| if let EntityKind::MText(t) = k { Some(t.contents.clone()) } else { None });
+                prop_row(ui, "Contents", |ui| {
+                    if let Some(s) = edit_field(ui, ui.scope_id().with(("mtxt", ids)), contents.clone()) {
+                        set = Some(json!({ "handles": ids, "text": s }));
+                    }
+                });
+                let height = shared("mtext.height", &|k| if let EntityKind::MText(t) = k { Some(lenx(t.height)) } else { None });
+                num(ui, "Text height", "height", height, &mut set, &mut bad, ids);
+                let width = shared("mtext.width", &|k| if let EntityKind::MText(t) = k { Some(lenx(t.width)) } else { None });
+                num(ui, "Defined width", "width", width, &mut set, &mut bad, ids);
+            }
+            EntityKind::LwPolyline(_) => {
+                // Only Length and Area need the vertices; the other rows read one field.
+                let geom = |p: &cadcraft_doc::LwPolyline| cadcraft_geom::Polyline { vertices: p.vertices.clone(), closed: p.closed };
+                let width = shared("poly.width", &|k| if let EntityKind::LwPolyline(p) = k { Some(lenx(p.const_width)) } else { None });
+                num(ui, "Global width", "width", width, &mut set, &mut bad, ids);
+                let length = shared("poly.length", &|k| if let EntityKind::LwPolyline(p) = k { Some(lenx(geom(p).len())) } else { None });
+                prop_row(ui, "Length", |ui| read_only(ui, &length));
+                let area = shared("poly.area", &|k| {
+                    if let EntityKind::LwPolyline(p) = k { Some(if p.closed { real(geom(p).area().abs()) } else { String::new() }) } else { None }
+                });
+                prop_row(ui, "Area", |ui| read_only(ui, &area));
+                let closed = shared("poly.closed", &|k| {
+                    if let EntityKind::LwPolyline(p) = k { Some(if p.closed { "Yes" } else { "No" }.to_string()) } else { None }
+                });
+                // Kept untranslated, so a change of language does not show stale text.
+                let closed = if closed == VARIES { closed } else { crate::i18n::t(&closed).to_string() };
+                prop_row(ui, "Closed", |ui| {
+                    if let Some(n) = pick_menu(ui, &closed, ["Yes", "No"].map(|s| crate::i18n::t(s).to_string())) {
+                        set = Some(json!({ "handles": ids, "closed": n == crate::i18n::t("Yes") }));
+                    }
+                });
+            }
+            EntityKind::Hatch(_) => {
+                let pattern = shared("hatch.pattern", &|k| if let EntityKind::Hatch(h) = k { Some(h.pattern.clone()) } else { None });
+                prop_row(ui, "Pattern", |ui| {
+                    ui.menu_button(pattern.clone(), |ui| {
+                        if let Some(name) = patterns::menu(ui, &pattern) {
+                            set = Some(json!({ "handles": ids, "pattern": name }));
+                            ui.close();
+                        }
+                    });
+                });
+                let scale = shared("hatch.scale", &|k| if let EntityKind::Hatch(h) = k { Some(realx(h.scale)) } else { None });
+                num(ui, "Scale", "scale", scale, &mut set, &mut bad, ids);
+                let angle = shared("hatch.angle", &|k| if let EntityKind::Hatch(h) = k { Some(realx(h.angle.to_degrees())) } else { None });
+                num(ui, "Angle", "angle", angle, &mut set, &mut bad, ids);
+            }
+            EntityKind::Insert(_) => {
+                // A dynamic block reference shows its dynamic block's name, as with one reference;
+                // its anonymous blocks (`*U12`) differ from one reference to the next.
+                let name = memo.get("insert.name", || {
+                    let names: Vec<String> = sel
+                        .iter()
+                        .filter_map(|h| match d.entity(*h).map(|x| &x.kind) {
+                            Some(EntityKind::Insert(i)) => Some(custom_properties(ui, app, *h).map_or_else(|| i.block.clone(), |(n, _)| n)),
+                            _ => None,
+                        })
+                        .collect();
+                    match names.first() {
+                        Some(n0) if names.iter().all(|n| n == n0) => n0.clone(),
+                        _ => VARIES.to_string(),
+                    }
+                });
+                let position = |key: &'static str, f: fn(&cadcraft_doc::Insert) -> f64| {
+                    shared(key, &|k| if let EntityKind::Insert(i) = k { Some(len(f(i))) } else { None })
+                };
+                for (label, value) in [
+                    ("Name", name),
+                    ("Position X", position("insert.x", |i| i.insert.x)),
+                    ("Position Y", position("insert.y", |i| i.insert.y)),
+                    ("Position Z", position("insert.z", |i| i.insert.z)),
+                ] {
+                    prop_row(ui, label, |ui| read_only(ui, &value));
+                }
+                let rotation = shared("insert.rotation", &|k| if let EntityKind::Insert(i) = k { Some(degx(i.rotation)) } else { None });
+                num(ui, "Rotation", "rotation", rotation, &mut set, &mut bad, ids);
+                let scale = shared("insert.scale", &|k| if let EntityKind::Insert(i) = k { Some(realx(i.scale.x)) } else { None });
+                num(ui, "Scale", "scale", scale, &mut set, &mut bad, ids);
             }
             _ => {}
         }
@@ -1170,9 +1685,22 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
         }
         let _ = app.run("properties.set", p);
     }
+    if let Some((c, p)) = object_action {
+        let _ = app.run(c, p);
+    }
+    // A described row the engine couldn't take (a value out of range…) says so.
+    if let Some(e) = edit
+        && let Ok(r) = app.run("properties.set", e.params)
+        && r["ignored"].as_array().is_some_and(|a| !a.is_empty())
+    {
+        app.session.echo(crate::tf!("{property}: that value can't be used here.", property = crate::i18n::t(e.label)));
+    }
     report_bad(app, bad);
     if let Some(p) = custom_set {
         let _ = app.run("blocks.reference.set", p);
+    }
+    if let Some(p) = att_set {
+        let _ = app.run("attedit", p);
     }
 }
 
@@ -1182,6 +1710,15 @@ mod tests {
     use crate::Services;
     use cadcraft_engine::Session;
     use egui::{Color32, Shape};
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn shown_part_takes_off_only_the_number_tag() {
+        assert_eq!(shown_part(&exact("5.00".into(), 5.0)), "5.00");
+        assert_eq!(shown_part("plain"), "plain");
+        assert_eq!(shown_part("a\u{1f}b"), "a\u{1f}b");
+        assert_eq!(shown_part(&format!("a{EXACT_SEP}b")), "a\u{1f}b");
+    }
 
     fn contains_swatch(shape: &Shape, color: Color32) -> bool {
         match shape {
@@ -1208,5 +1745,337 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(painted_blue, "a ByLayer entity on a blue layer needs a blue Properties swatch");
+    }
+
+    /// The texts of a painted shape, one string per text.
+    fn collect_text(shape: &Shape, out: &mut Vec<String>) {
+        match shape {
+            Shape::Text(t) => out.push(t.galley.text().to_string()),
+            Shape::Vec(shapes) => shapes.iter().for_each(|s| collect_text(s, out)),
+            _ => {}
+        }
+    }
+
+    /// Everything the Properties palette paints for the current selection, one string per text.
+    fn painted_texts(app: &mut CadApp, section: fn(&mut CadApp, &mut egui::Ui)) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1200.0))), ..Default::default() };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            app.logic(&ctx);
+            let mut output = ctx.run_ui(input.clone(), |ui| section(app, ui));
+            texts.clear();
+            output.shapes.iter().for_each(|s| collect_text(&s.shape, &mut texts));
+            output.textures_delta.clear();
+        }
+        texts
+    }
+
+    /// The Door fixture's `code value` lines as DXF pairs.
+    fn dxf(src: &str) -> String {
+        src.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (code, value) = l.split_once(' ').unwrap_or((l, ""));
+                format!("{code}\n{value}\n")
+            })
+            .collect()
+    }
+
+    /// An app whose drawing holds two references to the dynamic Door block, each changed so it
+    /// points at its own anonymous `*U…` block, as a real dynamic reference does.
+    fn app_with_two_door_references() -> CadApp {
+        let src = include_str!("../../io/tests/data/dynblock_door.txt").replace("\r\n", "\n");
+        let d = cadcraft_io::read_dxf(dxf(&src).as_bytes()).expect("the Door fixture reads");
+        let mut s = Session::empty();
+        s.open_drawing(d, "door", None);
+        let handles: Vec<Value> = [[100.0, 0.0], [100.0, 0.0]]
+            .map(|at| s.execute("insert", &json!({ "name": "Door", "at": at })).expect("Door inserts")["handle"].clone())
+            .to_vec();
+        for h in &handles {
+            s.execute("blocks.reference.set", &json!({ "handle": h, "name": "Visibility1", "value": "Closed" })).expect("Visibility1 sets");
+        }
+        {
+            let block = |h: &Value| match &s.doc().unwrap().entity(cadcraft_doc::Handle::parse_hex(h.as_str().unwrap()).unwrap()).unwrap().kind {
+                EntityKind::Insert(i) => i.block.clone(),
+                _ => panic!("the handle is not an insert"),
+            };
+            assert!(handles.iter().all(|h| block(h).starts_with("*U")), "the changed references point at anonymous blocks");
+        }
+        s.execute("select", &json!({ "handles": handles })).expect("the references select");
+        CadApp::new(s, Services::default())
+    }
+
+    /// Several references to one dynamic block show its name, not the anonymous `*U…` blocks
+    /// they point at; that fix had no regression test.
+    #[test]
+    fn several_dynamic_block_references_show_the_block_name() {
+        let mut app = app_with_two_door_references();
+        let texts = painted_texts(&mut app, properties_section);
+        assert!(texts.iter().any(|t| t == "Door"), "the dynamic block name shows; painted: {texts:?}");
+        assert!(!texts.iter().any(|t| t == VARIES), "both references show the same name; painted: {texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("*U")), "no anonymous block name shows; painted: {texts:?}");
+    }
+
+    /// Several dimensions selected: the Properties palette shows all of a dimension's properties,
+    /// `*VARIES*` for those that differ, and an edit applies to every dimension.
+    #[test]
+    fn several_dimensions_show_every_property_with_varies_for_different_ones() {
+        let mut app = CadApp::new(Session::default(), Services::default());
+        let first = app.run("dimlinear", json!({ "p1": [0, 0], "p2": [10, 0], "at": [5, 3] })).unwrap()["handle"].as_str().unwrap().to_string();
+        let second =
+            app.run("dimlinear", json!({ "p1": [0, 0], "p2": [20, 0], "at": [5, 6], "text": "X" })).unwrap()["handle"].as_str().unwrap().to_string();
+        app.run("select", json!({ "handles": [first, second] })).unwrap();
+
+        let texts = painted_texts(&mut app, properties_section);
+        for want in ["Text override", "Dim style", "Text height", "Arrow size", "Dim scale overall", "Precision"] {
+            assert!(texts.iter().any(|t| t.as_str() == crate::i18n::t(want)), "the palette shows `{want}`; painted: {texts:?}");
+        }
+        assert!(texts.iter().any(|t| t == VARIES), "the differing text override shows {VARIES}; painted: {texts:?}");
+
+        app.run("properties.set", json!({ "handles": [first, second], "textHeight": 7 })).unwrap();
+        let texts = painted_texts(&mut app, properties_section);
+        assert!(texts.iter().any(|t| t == "7.0000" || t == "7"), "the common text height is shown; painted: {texts:?}");
+    }
+
+    /// The engine compares dimension property values exactly. Check the Text height row
+    /// specifically: other dimension properties (measurement and text position) legitimately vary.
+    #[test]
+    fn round_off_next_to_zero_is_no_difference() {
+        let tag = |v: f64| super::exact("0.0000".into(), v);
+        assert_eq!(tag(0.0), tag(1.2e-16));
+        assert_eq!(tag(0.0), tag(-3e-15));
+        assert_ne!(tag(0.0), tag(1e-6), "a real difference below the display precision still shows");
+    }
+
+    #[test]
+    fn values_that_differ_below_the_display_precision_still_vary() {
+        let mut app = CadApp::new(Session::default(), Services::default());
+        let dims: Vec<String> = [10, 20]
+            .map(|x| app.run("dimlinear", json!({ "p1": [0, 0], "p2": [x, 0], "at": [5, 3] })).unwrap()["handle"].as_str().unwrap().to_string())
+            .to_vec();
+        app.run("select", json!({ "handles": dims.clone() })).unwrap();
+        app.run("properties.set", json!({ "handles": [dims[0].clone()], "textHeight": 7.0 })).unwrap();
+        app.run("properties.set", json!({ "handles": [dims[1].clone()], "textHeight": 7.0 + 1e-13 })).unwrap();
+        // The row's value is painted after its label (the measurements and text positions of the
+        // two dimensions do differ).
+        let text_height = |texts: &[String]| texts.iter().position(|t| t == "Text height").and_then(|i| texts.get(i + 1)).cloned();
+        let texts = painted_texts(&mut app, properties_section);
+        assert_ne!(text_height(&texts).as_deref(), Some(VARIES), "noise below 12 digits is not a difference; painted: {texts:?}");
+        app.run("properties.set", json!({ "handles": [dims[1].clone()], "textHeight": 7.000001 })).unwrap();
+        let texts = painted_texts(&mut app, properties_section);
+        assert_eq!(text_height(&texts).as_deref(), Some(VARIES), "7 and 7.000001 differ although both show as 7.0000; painted: {texts:?}");
+
+        let mut app = CadApp::new(Session::default(), Services::default());
+        let circles = circles(&mut app, &[2, 2], json!({}));
+        app.run("select", json!({ "handles": circles.clone() })).unwrap();
+        app.run("properties.set", json!({ "handles": [circles[1].clone()], "radius": 2.000001 })).unwrap();
+        let h = palette(app);
+        assert!(h.query_all_by_value(VARIES).count() > 0, "radii 2 and 2.000001 vary");
+    }
+
+    /// Two objects of each type, selected together: the palette shows the type's properties (not
+    /// just General), `*VARIES*` for the ones that differ, and an edit reaches both objects.
+    #[test]
+    fn several_objects_of_one_type_show_their_properties_with_varies() {
+        let cases: [(&str, [Value; 2], &[&str]); 6] = [
+            ("line", [json!({ "points": [[0, 0], [10, 0]] }), json!({ "points": [[0, 5], [20, 5]] })], &["Start X", "Length", "Angle"]),
+            ("circle", [json!({ "center": [0, 0], "radius": 2 }), json!({ "center": [9, 9], "radius": 5 })], &["Center X", "Radius", "Area"]),
+            (
+                "text",
+                [json!({ "at": [0, 0], "text": "A", "height": 2 }), json!({ "at": [0, 9], "text": "B", "height": 3 })],
+                &["Contents", "Height", "Rotation"],
+            ),
+            (
+                "pline",
+                [json!({ "vertices": [[0, 0], [4, 0], [4, 4]] }), json!({ "vertices": [[0, 9], [8, 9], [8, 12]] })],
+                &["Global width", "Length", "Closed"],
+            ),
+            (
+                "arc",
+                [json!({ "center": [0, 0], "radius": 3, "start": 0, "end": 90 }), json!({ "center": [9, 0], "radius": 6, "start": 10, "end": 80 })],
+                &["Radius", "Start angle", "End angle"],
+            ),
+            (
+                "mtext",
+                [json!({ "at": [0, 0], "text": "A", "height": 2 }), json!({ "at": [0, 9], "text": "B", "height": 3 })],
+                &["Contents", "Text height", "Defined width"],
+            ),
+        ];
+        for (command, params, labels) in cases {
+            let mut app = CadApp::new(Session::default(), Services::default());
+            let handles: Vec<String> = params
+                .iter()
+                .map(|p| {
+                    let out = app.run(command, p.clone()).unwrap();
+                    out["handle"].as_str().map_or_else(|| out["handles"][0].as_str().unwrap().to_string(), str::to_string)
+                })
+                .collect();
+            app.run("select", json!({ "handles": handles })).unwrap();
+            let texts = painted_texts(&mut app, properties_section);
+            for want in labels {
+                assert!(texts.iter().any(|t| t.as_str() == crate::i18n::t(want)), "{command}: the palette shows `{want}`; painted: {texts:?}");
+            }
+            assert!(texts.iter().any(|t| t == VARIES), "{command}: differing values show {VARIES}; painted: {texts:?}");
+        }
+    }
+
+    /// The radius of every selected circle.
+    fn selected_radii(app: &CadApp) -> Vec<f64> {
+        let d = app.session.doc().unwrap();
+        app.session
+            .selection()
+            .iter()
+            .filter_map(|h| d.entity(*h))
+            .filter_map(|e| if let EntityKind::Circle(c) = &e.kind { Some(c.radius) } else { None })
+            .collect()
+    }
+
+    /// The radius of each circle in `handles`, selected or not.
+    fn radii_of(app: &CadApp, handles: &[String]) -> Vec<f64> {
+        let d = app.session.doc().unwrap();
+        handles
+            .iter()
+            .filter_map(|h| d.entity(cadcraft_doc::Handle::parse_hex(h)?))
+            .filter_map(|e| if let EntityKind::Circle(c) = &e.kind { Some(c.radius) } else { None })
+            .collect()
+    }
+
+    /// A palette showing `app`'s selection, a few frames in.
+    fn palette(app: CadApp) -> egui_kittest::Harness<'static, CadApp> {
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(400.0, 1200.0)).build_ui_state(|ui, app: &mut CadApp| properties_section(app, ui), app);
+        h.run_steps(3);
+        h
+    }
+
+    /// Types `text` into the first `*VARIES*` field (the Radius, whose row comes first) and commits it.
+    fn type_into_first_varies(h: &mut egui_kittest::Harness<'static, CadApp>, text: &str) {
+        let field = h.get_all_by_value(VARIES).next().unwrap();
+        field.focus();
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(2);
+        h.get_all_by_value(VARIES).next().unwrap().type_text(text);
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+    }
+
+    fn circles(app: &mut CadApp, radii: &[i32], extra: Value) -> Vec<String> {
+        radii
+            .iter()
+            .map(|r| {
+                let mut p = json!({ "center": [0, 0], "radius": r });
+                if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+                    o.extend(e.clone());
+                }
+                app.run("circle", p).unwrap()["handle"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    /// A value typed into the palette goes to every selected object, not just the first.
+    #[test]
+    fn typing_a_shared_value_changes_every_selected_object() {
+        let mut app = CadApp::new(Session::default(), Services::default());
+        let handles = circles(&mut app, &[2, 5, 9], json!({}));
+        app.run("select", json!({ "handles": handles })).unwrap();
+        let mut h = palette(app);
+        type_into_first_varies(&mut h, "7");
+        assert_eq!(selected_radii(h.state()), vec![7.0, 7.0, 7.0], "all three circles take the typed radius");
+    }
+
+    /// The edit to several objects is one undo step.
+    #[test]
+    fn editing_several_objects_is_one_undo_step() {
+        let mut app = CadApp::new(Session::default(), Services::default());
+        let handles = circles(&mut app, &[2, 5, 9], json!({}));
+        app.run("select", json!({ "handles": handles.clone() })).unwrap();
+        let mut h = palette(app);
+        type_into_first_varies(&mut h, "7");
+        assert_eq!(radii_of(h.state(), &handles), vec![7.0, 7.0, 7.0], "the edit reached all three");
+        h.state_mut().run("undo", json!({})).unwrap();
+        assert_eq!(radii_of(h.state(), &handles), vec![2.0, 5.0, 9.0], "one undo puts back all three radii");
+    }
+
+    /// A mixed selection has no type to show: only the properties every object has (General), so
+    /// no Radius row, however different the circles' radii are. One object is unchanged: its own
+    /// values, nothing varies.
+    #[test]
+    fn mixed_types_show_general_only_and_one_object_is_unchanged() {
+        let mut app = CadApp::new(Session::default(), Services::default());
+        let mut handles = circles(&mut app, &[2, 5], json!({}));
+        let line = app.run("line", json!({ "points": [[0, 0], [10, 0]] })).unwrap()["handles"][0].as_str().unwrap().to_string();
+        let circles_only = handles.clone();
+        handles.push(line);
+        app.run("select", json!({ "handles": handles })).unwrap();
+        let mut h = palette(app);
+        assert_eq!(h.query_all_by_value(VARIES).count(), 0, "two circles and a line show no Radius to vary");
+        h.state_mut().run("select", json!({ "handles": circles_only.clone() })).unwrap();
+        h.run_steps(3);
+        assert!(h.query_all_by_value(VARIES).count() > 0, "the two circles alone do show it");
+        h.state_mut().run("select", json!({ "handles": [circles_only[0].clone()] })).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_value(VARIES).count(), 0, "one circle shows its own radius");
+        assert!(h.query_all_by_value("2.0000").count() > 0);
+    }
+
+    /// The values the palette works out are kept for a drawing revision and a selection, and
+    /// worked out again when either changes.
+    #[test]
+    fn shared_values_follow_the_drawing_and_the_selection() {
+        let mut app = CadApp::new(Session::default(), Services::default());
+        let handles: Vec<String> =
+            [2, 5].map(|r| app.run("circle", json!({ "center": [0, 0], "radius": r })).unwrap()["handle"].as_str().unwrap().to_string()).to_vec();
+        app.run("select", json!({ "handles": handles.clone() })).unwrap();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(vec2(400.0, 1200.0)).build_ui_state(|ui, app: &mut CadApp| properties_section(app, ui), app);
+        h.run_steps(3);
+        assert!(h.query_all_by_value(VARIES).count() > 0, "two different radii show {VARIES}");
+        h.state_mut().run("properties.set", json!({ "handles": handles, "radius": 4.0 })).unwrap();
+        h.run_steps(3);
+        assert!(h.query_all_by_value(VARIES).count() == 0, "after both radii are 4 nothing varies");
+        h.state_mut().run("select", json!({ "handles": [handles[0].clone()] })).unwrap();
+        h.run_steps(3);
+        assert!(h.query_all_by_value("4.0000").count() > 0, "one circle alone shows its radius");
+    }
+
+    /// The painted texts with their top edge, in paint order.
+    fn painted_texts_at(shape: &Shape, out: &mut Vec<(String, f32)>) {
+        match shape {
+            Shape::Text(t) => out.push((t.galley.text().to_string(), t.pos.y)),
+            Shape::Vec(shapes) => shapes.iter().for_each(|shape| painted_texts_at(shape, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_layer_list_is_sorted_by_name_not_by_creation_order() {
+        // #2858: layers made out of order (Z, a, M) show A to Z, ignoring case, as in the Layer
+        // Properties Manager.
+        let mut app = CadApp::new(Session::default(), Services::default());
+        for name in ["Z_Finish", "a_Base", "M_Layout"] {
+            app.run("layer.new", json!({ "name": name })).unwrap();
+        }
+        app.ui.show_layer_list = true;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 1200.0))), ..Default::default() };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            app.logic(&ctx);
+            let mut output = ctx.run_ui(input.clone(), |ui| layers_section(&mut app, ui));
+            texts.clear();
+            output.shapes.iter().for_each(|shape| painted_texts_at(&shape.shape, &mut texts));
+            output.textures_delta.clear();
+        }
+        let names = ["0", "a_Base", "M_Layout", "Z_Finish"];
+        let mut rows: Vec<(String, f32)> = texts.into_iter().filter(|(t, _)| names.contains(&t.as_str())).collect();
+        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // The current layer's name is painted first, in the combo above the list; the list follows.
+        assert_eq!(rows.remove(0).0, "0", "the combo above the list shows the current layer");
+        let order: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(order, names, "the list runs from top to bottom by name");
     }
 }

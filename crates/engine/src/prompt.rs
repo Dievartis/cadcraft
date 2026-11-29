@@ -26,6 +26,43 @@ impl Accept {
     pub const SELECT: Accept = Accept { point: true, number: false, text: false, select: true, enter: true };
 }
 
+/// Prompts that ask for one of their keywords, which AutoCAD 2024 writes without "or" before them:
+/// "Enter an option [?/Make/Set/…]:", "Enter layout option [Copy/Delete/…/?] <set>:", "New color
+/// [Truecolor/COlorbook] <BYLAYER>:". A prompt asking for something else besides its keywords has
+/// it: "Enter block name or [?]:", "Specify insertion base point or [Basepoint/…]:". Read from
+/// AutoCAD's command line over measured runs, where no prompt was written both ways.
+const NO_OR: &[&str] = &[
+    "Bring to front",
+    "Calculate rectangle dimensions based on",
+    "Choose mode for selected object conversion",
+    "Create annotative block",
+    "Enter a configuration option",
+    "Enter a plotting preference",
+    "Enter an annotation option",
+    "Enter an option",
+    "Enter an option to change",
+    "Enter attribute visibility setting",
+    "Enter justification",
+    "Enter layout option",
+    "Enter leader format option",
+    "Enter line spacing type",
+    "Enter object ordering option",
+    "Enter option",
+    "Enter polyline linetype generation option",
+    "Enter property to change",
+    "Enter states to change",
+    "Enter the type of array",
+    "Enter type of unused objects to purge",
+    "Enter viewport arrangement",
+    "Explode block",
+    "New color",
+    "Orient relative to sheet in paper space viewports",
+    "Select a content type",
+    "Select a leader type",
+    "Use landing",
+    "Viewport View Locking",
+];
+
 /// A prompt shown on the command line.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,13 +75,18 @@ pub struct Prompt {
     /// Rubber-band origin (for direct distance entry, ortho and polar).
     pub base: Option<Vec2>,
     /// The command resolves deferred tangent/perpendicular snaps ([`Input::Deferred`]) at this
-    /// prompt (a point with no base yet, e.g. the first point of a line). Elsewhere a deferred
-    /// pick arrives as the plain point it was picked at.
+    /// prompt (a point with no base yet, e.g. the first point of a line; with a base, only
+    /// tangents, e.g. a circle's radius). Elsewhere a deferred pick arrives as the plain point it
+    /// was picked at.
     pub deferred: bool,
     /// The base is a rectangle's first corner (ZOOM Window, PLOTWINDOW, RECTANG, ARRAYRECT's unit
     /// cell): ortho does not bend the opposite corner, so the rectangle keeps its area.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub corner: bool,
+    /// Dynamic Input asks for this point as X and Y, whatever DYNPIFORMAT says: a rectangle's size
+    /// (RECTANG's other corner), as the reference application does.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub xy: bool,
     /// The grip this prompt stretches (one hot grip at the STRETCH prompt), as (object, grip
     /// index): Dynamic Input shows its dimensions ([`crate::grip_dims`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,15 +108,76 @@ pub struct Prompt {
     /// the routine writes, so it cannot be read for the word "Select" (#1598).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub picks_one: bool,
+    /// The message's source when values are put in it ([`Prompt::with_values`]): `message` is the
+    /// English text with the values in, and the interface translates the source and puts the
+    /// values back, so a translation can move them (#2611).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<Template>,
+    /// The prompt takes a block's name as well as its keywords: a Greek word that is an existing
+    /// block's name is that block, not a keyword read from its Latin keys.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub takes_block: bool,
 }
 
-/// Parse `@distance<angle` (relative polar), returning `(distance, angle in radians)`.
+/// A prompt message's source text, naming its values in braces (`"Enter value for {tag}"`), and
+/// the values.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Template {
+    pub source: &'static str,
+    pub values: Vec<(&'static str, String)>,
+}
+
+/// `source` with each `{name}` replaced by its value. A value is put in as it is, never read
+/// for braces again, so a block named `{tag}` stays `{tag}`; a name with no value stays.
+pub fn fill(source: &str, values: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some((before, tail)) = rest.split_once('{') {
+        out.push_str(before);
+        let Some((key, after)) = tail.split_once('}') else {
+            out.push('{');
+            rest = tail;
+            break;
+        };
+        match values.iter().find(|(name, _)| *name == key) {
+            Some((_, value)) => out.push_str(value),
+            None => {
+                out.push('{');
+                out.push_str(key);
+                out.push('}');
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse `@distance<angle` (relative polar), returning `(distance, angle in radians)`. The
+/// world-relative forms `@*distance<angle` and `*@distance<angle` measure the angle in the WCS.
 /// Returns `None` for any other form.
 pub fn parse_polar_text(text: &str, angles: &crate::units::AngleSettings) -> Option<(f64, f64)> {
-    let body = text.trim().strip_prefix('@')?; // relative form only
+    let t = text.trim();
+    let (mut world, t) = match t.strip_prefix('*') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, t),
+    };
+    let body = t.strip_prefix('@')?.trim(); // relative form only
+    let body = match body.strip_prefix('*') {
+        Some(r) => {
+            world = true;
+            r.trim_start()
+        }
+        None => body,
+    };
+    let angles = if world { angles.world() } else { *angles };
     let (d, a) = body.split_once('<')?;
-    let dist = d.trim().parse::<f64>().ok()?;
-    let angle = angles.amount(a.trim())?;
+    // Read as `parse_point_in` reads it, fractions (`1/2`) included.
+    let dist = crate::units::parse_distance(d)?;
+    // The direction `@d<a` draws along, as `parse_point_in` reads it (ANGBASE, ANGDIR and the
+    // UCS applied): a world angle.
+    let a = a.trim();
+    let angle = if a.starts_with('<') { angles.direction(&format!("<{a}"))? } else { angles.direction(a)? };
     (dist.is_finite() && angle.is_finite()).then_some((dist, angle))
 }
 
@@ -90,6 +193,20 @@ impl Prompt {
     pub fn new(message: impl Into<String>, accept: Accept) -> Self {
         Prompt { message: message.into(), accept, ..Default::default() }
     }
+    /// A message with values in it: `source` names them in braces (`"Enter value for {tag}"`,
+    /// `[("tag", tag)]`). The interface translates `source` before the values go in; everything
+    /// else reads `message`, the English text.
+    pub fn with_values(source: &'static str, values: impl Into<Vec<(&'static str, String)>>, accept: Accept) -> Self {
+        let values = values.into();
+        Prompt { message: fill(source, &values), template: Some(Template { source, values }), accept, ..Default::default() }
+    }
+    /// The same prompt asking something else: `message` replaced, and its template with it (one
+    /// left behind would show the old message, translated).
+    pub fn reworded(mut self, message: impl Into<String>) -> Self {
+        self.message = message.into();
+        self.template = None;
+        self
+    }
     /// The grip being stretched (the `grip` field).
     pub fn grip(mut self, g: (Handle, usize)) -> Self {
         self.grip = Some(g);
@@ -98,6 +215,11 @@ impl Prompt {
     /// The visual chooser the UI can show (the `picker` field).
     pub fn picker(mut self, p: Picker) -> Self {
         self.picker = Some(p);
+        self
+    }
+    /// Takes a block's name besides its keywords (the `takes_block` field).
+    pub fn takes_block(mut self) -> Self {
+        self.takes_block = true;
         self
     }
     pub fn kw(mut self, k: &[&str]) -> Self {
@@ -116,6 +238,11 @@ impl Prompt {
     pub fn corner(mut self, p: Vec2) -> Self {
         self.base = Some(p);
         self.corner = true;
+        self
+    }
+    /// Dynamic Input asks for X and Y (the `xy` field).
+    pub fn xy(mut self) -> Self {
+        self.xy = true;
         self
     }
     /// Asks for a distance from the base (the `distance` field).
@@ -148,15 +275,7 @@ impl Prompt {
         }
         let mut s = self.message.clone();
         if !self.keywords.is_empty() {
-            // A question offers its answers ("Fix any errors detected? [Yes/No]"); anything else
-            // offers options besides what it asks for ("Specify next point or [Undo]").
-            s.push_str(if self.message.is_empty() {
-                "["
-            } else if self.message.ends_with('?') {
-                " ["
-            } else {
-                " or ["
-            });
+            s.push_str(self.keyword_lead());
             s.push_str(&self.keywords.join("/"));
             s.push(']');
         }
@@ -166,6 +285,20 @@ impl Prompt {
         s.push(':');
         s
     }
+    /// What goes between the message and its keywords. A question offers its answers ("Fix any
+    /// errors detected? [Yes/No]"), and so does a prompt for an option ([`NO_OR`]): " [". Anything
+    /// else offers options besides what it asks for ("Specify next point or [Undo]"): " or [". With
+    /// no message, "[". The command line in the window draws the keywords itself and takes this
+    /// too.
+    pub fn keyword_lead(&self) -> &'static str {
+        if self.message.is_empty() {
+            "["
+        } else if self.message.ends_with('?') || NO_OR.contains(&self.message.as_str()) {
+            " ["
+        } else {
+            " or ["
+        }
+    }
     /// Match typed text against keywords: full word or the capitalised shortcut, case-insensitive.
     pub fn match_keyword(&self, text: &str) -> Option<String> {
         let t = text.trim();
@@ -173,6 +306,24 @@ impl Prompt {
             return None;
         }
         let tl = t.to_ascii_lowercase();
+        // A keyword typed with the Greek keyboard layout active (ΘΝΔΟ for Undo) is its Latin keys, unless
+        // the prompt offers that spelling itself (a Greek keyword in a LISP program's list): its word
+        // or a prefix of it as typed (ΘΝ for ΘΝΔΟ, not UN for Undo) is read before the Latin keys.
+        if let Some(latin) = crate::keyboard::latin_keys(t) {
+            // Greek letters have case, accents and a final sigma, which the ASCII-only folding above does not see.
+            let typed = crate::keyboard::greek_fold(t).unwrap_or_else(|| latin.clone());
+            let greek = || self.keywords.iter().filter_map(|k| crate::keyboard::greek_fold(k).map(|fold| (k, fold)));
+            return greek()
+                .find(|(_, k)| *k == typed)
+                .or_else(|| greek().find(|(_, k)| k.starts_with(&typed)))
+                .map(|(k, _)| k.clone())
+                .or_else(|| self.match_latin_keyword(&latin));
+        }
+        self.match_latin_keyword(&tl)
+    }
+
+    /// [`Prompt::match_keyword`] for text already read as Latin letters, in lower case.
+    fn match_latin_keyword(&self, tl: &str) -> Option<String> {
         let keys = self.keywords.iter().map(|k| {
             let shortcut: String = k.chars().filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).collect::<String>().to_ascii_lowercase();
             let shortcut =
@@ -180,10 +331,13 @@ impl Prompt {
             (k, k.to_ascii_lowercase(), shortcut)
         });
         // A whole keyword or its capital-letter shortcut wins over a prefix of another keyword
-        // (`M` is Multiple, not a prefix of mEthod).
+        // (`M` is Multiple, not a prefix of mEthod). A prefix reaches past the keyword's last
+        // capital, as in AutoCAD: `L` is none of LAyer, LType, ltScale or LWeight (AutoCAD 2024's
+        // CHPROP: "Ambiguous response, please clarify..."), `LTS` is ltScale.
+        let past_capitals = |k: &str| k.char_indices().rfind(|(_, c)| c.is_ascii_uppercase() || c.is_ascii_digit()).map_or(1, |(i, _)| i + 1);
         keys.clone()
-            .find(|(_, kl, sc)| tl == *kl || tl == *sc)
-            .or_else(|| keys.clone().find(|(_, kl, sc)| tl.len() >= sc.len() && kl.starts_with(&tl)))
+            .find(|(_, kl, sc)| tl == kl.as_str() || tl == sc.as_str())
+            .or_else(|| keys.clone().find(|(k, kl, _)| tl.len() >= past_capitals(k) && kl.starts_with(tl)))
             .map(|(k, _, _)| k.clone())
     }
 }
@@ -215,13 +369,28 @@ pub enum Step {
 
 /// A prompt-driven command.
 pub trait Interactive: Send {
+    /// Cycle a parametric object's insertion anchor while placing it.
+    fn cycle_alignment(&mut self, _s: &mut Session) -> Option<String> {
+        None
+    }
+    /// Command-specific vertex handles: world position and selected state.
+    fn vertex_markers(&self, _s: &Session) -> Vec<(Vec2, bool)> {
+        Vec::new()
+    }
     fn name(&self) -> &'static str;
     fn prompt(&self, s: &Session) -> Prompt;
     fn input(&mut self, s: &mut Session, i: Input) -> Result<Step>;
+    /// Input method that accepts a shift parameter.
+    fn input_with_shift(&mut self, s: &mut Session, input: Input, _shift: bool) -> Result<Step> {
+        self.input(s, input)
+    }
     /// Called once when the command starts (may finish at once, e.g. with a pickfirst selection).
     fn begin(&mut self, _s: &mut Session) -> Result<Step> {
         Ok(Step::Continue)
     }
+    /// Called when the command is cancelled from outside (Esc, or another command starting),
+    /// before it finishes: what it records on every exit path.
+    fn cancelled(&mut self, _s: &mut Session) {}
     /// Rubber-band geometry for the cursor position.
     fn preview(&self, _s: &Session, _cursor: Vec2) -> Vec<EntityKind> {
         Vec::new()
@@ -238,11 +407,62 @@ pub trait Interactive: Send {
     fn drag(&self, _s: &Session, _cursor: Vec2) -> Option<Drag> {
         None
     }
-    /// The multiline text being typed (MTEXT, once its box is known) with empty contents: where
-    /// the UI places its in-place editor and with which height, width and justification.
+    /// The multiline text being typed (MTEXT, once its box is known, with empty contents) or edited
+    /// (TEXTEDIT on an MTEXT or a multileader's text, or TABLEDIT on a table cell, with its
+    /// contents): where the UI places its in-place editor and with which height, width,
+    /// justification and starting text.
     fn editing_mtext(&self) -> Option<cadcraft_doc::MText> {
         None
     }
+    /// The text the in-place editor edits: where, how, its current contents and what kind of
+    /// object holds it. By default the new multiline text of [`Interactive::editing_mtext`].
+    fn text_editor(&self) -> Option<TextEditor> {
+        self.editing_mtext().map(|mtext| TextEditor { mtext, kind: EditorKind::NewMText, key: String::new(), extents: None })
+    }
+    /// What the drawing area shows in place of the drawing while the command runs (DVIEW draws
+    /// only its preview set); `None` shows the drawing.
+    fn display_only(&self, _s: &Session) -> Option<DisplayOnly> {
+        None
+    }
+}
+
+/// See [`Interactive::display_only`]: the only things drawn in the current view while a command
+/// runs. The whole drawing is drawn again when it ends.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DisplayOnly {
+    /// Objects of the drawing, drawn as they are.
+    pub handles: Vec<Handle>,
+    /// Geometry that is not in the drawing (DVIEW's sample house, or an insert of the drawing's
+    /// DVIEWBLOCK block), with its own properties.
+    pub extra: Vec<cadcraft_doc::Entity>,
+}
+
+/// What the in-place text editor edits ([`Interactive::text_editor`]). The editor answers the
+/// command's text prompt with the new contents (`Input::Text`), or Enter to keep the old text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextEditor {
+    /// Where the box sits (insertion point, attachment, rotation), its width (0: grows with the
+    /// text), text height and style; `contents` is the text to start from.
+    pub mtext: cadcraft_doc::MText,
+    pub kind: EditorKind,
+    /// Which object is being edited: a new key means a new text to load.
+    pub key: String,
+    /// The drawn text's extents in drawing units, when known (one line of text): the box covers
+    /// them, whatever the justification.
+    pub extents: Option<cadcraft_geom::Bounds2>,
+}
+
+/// The kind of text the in-place editor edits.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditorKind {
+    /// Multiline text being created (MTEXT).
+    NewMText,
+    /// Existing multiline text: an MTEXT, a multileader's text.
+    MText,
+    /// One line of plain text (TEXT, attribute definition): no formatting, Enter finishes.
+    Line,
+    /// A dimension's text: `<>` stands for the measured value, shown as `measured`.
+    Dimension { measured: String },
 }
 
 /// See [`Interactive::drag`].
@@ -258,10 +478,9 @@ pub struct Drag {
 }
 
 /// Parse a typed point: `x,y[,z]`, `@dx,dy`, `@dist<angle`, `dist<angle`, `#x,y` (absolute),
-/// `*x,y` and `*@dx,dy`/`@*dx,dy` (world coordinates: the same as the plain forms, as there is no
-/// UCS yet).
+/// `*x,y` and `*@dx,dy`/`@*dx,dy` (world coordinates).
 /// Relative forms use `last`. Polar angles read the default angle settings (degrees from +X,
-/// counterclockwise); `parse_point_with` reads a drawing's.
+/// counterclockwise); `parse_point_with` reads a drawing's, `parse_point_in` a UCS too.
 pub fn parse_point(text: &str, last: Vec2) -> Option<Vec2> {
     parse_point_with(text, last, &crate::units::AngleSettings::default())
 }
@@ -269,14 +488,31 @@ pub fn parse_point(text: &str, last: Vec2) -> Option<Vec2> {
 /// `parse_point` with polar angles read per `angles` (AUNITS, ANGBASE, ANGDIR); `d<<a` and
 /// `d<<<a` measure from +X counterclockwise (in degrees and in AUNITS).
 pub fn parse_point_with(text: &str, last: Vec2, angles: &crate::units::AngleSettings) -> Option<Vec2> {
+    parse_point_in(text, last, angles, &crate::ucs::UcsFrame::WORLD)
+}
+
+/// `parse_point_with` in a UCS: coordinates are UCS coordinates (`x,y` from its origin along its
+/// axes, `@dx,dy` along its axes), and polar angles are measured as `angles` says (which carries
+/// the UCS rotation, [`crate::units::AngleSettings::ucs`]). A `*` prefix reads the point in
+/// world coordinates instead. `last` and the result are world points.
+pub fn parse_point_in(text: &str, last: Vec2, angles: &crate::units::AngleSettings, ucs: &crate::ucs::UcsFrame) -> Option<Vec2> {
     let t = text.trim();
     if t.is_empty() {
         return None;
     }
-    let t = t.strip_prefix('*').map_or(t, str::trim_start);
+    let (mut world, t) = match t.strip_prefix('*') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, t),
+    };
     let (rel, body) = if let Some(b) = t.strip_prefix('@') {
         let b = b.trim();
-        (true, b.strip_prefix('*').map_or(b, str::trim_start))
+        match b.strip_prefix('*') {
+            Some(r) => {
+                world = true;
+                (true, r.trim_start())
+            }
+            None => (true, b),
+        }
     } else if let Some(b) = t.strip_prefix('#') {
         (false, b.trim())
     } else {
@@ -285,11 +521,15 @@ pub fn parse_point_with(text: &str, last: Vec2, angles: &crate::units::AngleSett
     if rel && body.is_empty() {
         return Some(last);
     }
+    let (frame, angles) = if world { (crate::ucs::UcsFrame::WORLD, angles.world()) } else { (*ucs, *angles) };
+    // `p`: a world displacement (polar, whose angle already says the UCS's direction), or UCS
+    // coordinates (`x,y`).
     let p = if let Some((d, a)) = body.split_once('<') {
         let dist = crate::units::parse_distance(d)?;
         // `d<<a` / `d<<<a`: the override prefixes keep their `<<` / `<<<`.
         let ang = if a.starts_with('<') { angles.direction(&format!("<{a}"))? } else { angles.direction(a)? };
-        Vec2::from_angle(ang) * dist
+        let v = Vec2::from_angle(ang) * dist;
+        if rel { last + v } else { frame.origin.xy() + v }
     } else {
         let parts: Vec<&str> = body.split(',').collect();
         if parts.len() < 2 || parts.len() > 3 {
@@ -300,10 +540,10 @@ pub fn parse_point_with(text: &str, last: Vec2, angles: &crate::units::AngleSett
         if let Some(z) = parts.get(2) {
             crate::units::parse_distance(z)?;
         }
-        Vec2::new(x, y)
+        let v = Vec2::new(x, y);
+        if rel { last + frame.vec_to_wcs(v) } else { frame.to_wcs(v) }
     };
-    let r = if rel { last + p } else { p };
-    r.is_finite().then_some(r)
+    p.is_finite().then_some(p)
 }
 
 #[cfg(test)]
@@ -329,17 +569,114 @@ mod tests {
         assert_eq!(parse_point("1,2,3,4", last), None);
     }
 
+    /// A keyword the prompt offers in Greek is matched as spelled (any case, accent or final sigma,
+    /// or a prefix) before the Latin reading of the same keys; without one, the keys answer the
+    /// Latin keyword.
+    #[test]
+    fn a_greek_keyword_is_matched_as_spelled_before_its_latin_reading() {
+        // ΘΝΔΟ is the keys U-N-D-O, so it answers Undo, unless the prompt offers the Greek word itself
+        // (a LISP program's keyword list).
+        let both = Prompt::new("", Accept::TEXT).kw(&["Undo", "ΘΝΔΟ"]);
+        assert_eq!(both.match_keyword("ΘΝΔΟ").as_deref(), Some("ΘΝΔΟ"));
+        assert_eq!(both.match_keyword("θνδο").as_deref(), Some("ΘΝΔΟ"), "Greek case is folded like Latin case");
+        assert_eq!(both.match_keyword("Undo").as_deref(), Some("Undo"));
+        // A prefix of the Greek word as typed (ΘΝ) is that keyword, not the Latin prefix UN of Undo.
+        assert_eq!(both.match_keyword("ΘΝ").as_deref(), Some("ΘΝΔΟ"));
+        assert_eq!(both.match_keyword("θν").as_deref(), Some("ΘΝΔΟ"), "in either case");
+        assert_eq!(both.match_keyword("θνδό").as_deref(), Some("ΘΝΔΟ"), "with an accent");
+        let sigma = Prompt::new("", Accept::TEXT).kw(&["Last", "ΛΑΣΤ"]);
+        assert_eq!(sigma.match_keyword("λας").as_deref(), Some("ΛΑΣΤ"), "a final sigma folds too");
+        let latin = Prompt::new("", Accept::TEXT).kw(&["Undo"]);
+        assert_eq!(latin.match_keyword("ΘΝ").as_deref(), Some("Undo"));
+        assert_eq!(latin.match_keyword("ΘΝΔΟ").as_deref(), Some("Undo"));
+        assert_eq!(latin.match_keyword("Θ").as_deref(), Some("Undo"), "a Greek-layout shortcut still works");
+    }
+
+    #[test]
+    fn values_fill_a_template() {
+        let v = |pairs: &[(&'static str, &str)]| pairs.iter().map(|(k, v)| (*k, v.to_string())).collect::<Vec<_>>();
+        assert_eq!(fill("Enter value for {tag}", &v(&[("tag", "NUMBER")])), "Enter value for NUMBER");
+        assert_eq!(fill("{b}/{a}", &v(&[("a", "1"), ("b", "2")])), "2/1");
+        // A value is put in as it is: braces in it are not read again.
+        assert_eq!(fill("Block \"{name}\"?", &v(&[("name", "{name}")])), "Block \"{name}\"?");
+        // A name with no value, and an unclosed brace, stay as written.
+        assert_eq!(fill("{a} {missing}", &v(&[("a", "x")])), "x {missing}");
+        assert_eq!(fill("width {a", &v(&[("a", "x")])), "width {a");
+        let p = Prompt::with_values("Enter value for {tag}", [("tag", "NUMBER".to_string())], Accept::TEXT).default("A-1");
+        assert_eq!(p.message, "Enter value for NUMBER");
+        assert_eq!(p.display(), "Enter value for NUMBER <A-1>:");
+        assert_eq!(p.template.as_ref().map(|t| t.source), Some("Enter value for {tag}"));
+        assert!(Prompt::new("Select objects", Accept::SELECT).template.is_none());
+    }
+
     #[test]
     fn keywords() {
         let p = Prompt::new("Specify next point", Accept::POINT).kw(&["Undo", "Close"]);
         assert_eq!(p.display(), "Specify next point or [Undo/Close]:");
         let q = Prompt::new("Erase polyline?", Accept::TEXT).kw(&["Yes", "No"]).default("No");
         assert_eq!(q.display(), "Erase polyline? [Yes/No] <No>:");
+        // A prompt for an option has no "or", as AutoCAD writes it.
+        let o = Prompt::new("Enter an option", Accept::TEXT).kw(&["Close", "Join"]);
+        assert_eq!(o.display(), "Enter an option [Close/Join]:");
+        let c = Prompt::new("New color", Accept::TEXT).kw(&["Truecolor", "COlorbook"]).default("BYLAYER");
+        assert_eq!(c.display(), "New color [Truecolor/COlorbook] <BYLAYER>:");
+        let b = Prompt::new("Enter block name", Accept::TEXT).kw(&["?"]);
+        assert_eq!(b.display(), "Enter block name or [?]:");
         assert_eq!(p.match_keyword("u").as_deref(), Some("Undo"));
         assert_eq!(p.match_keyword("CL").as_deref(), Some("Close"));
         assert_eq!(p.match_keyword("x"), None);
         let q = Prompt::new("", Accept::POINT).kw(&["3P", "2P", "Ttr"]);
         assert_eq!(q.match_keyword("3p").as_deref(), Some("3P"));
         assert_eq!(q.match_keyword("t").as_deref(), Some("Ttr"));
+        // A prefix reaches past the last capital (AutoCAD 2024's CHPROP: `L` is ambiguous).
+        let c =
+            Prompt::new("Enter property to change", Accept::TEXT).kw(&["Color", "LAyer", "LType", "ltScale", "LWeight", "Thickness", "TRansparency"]);
+        assert_eq!(c.match_keyword("l"), None);
+        assert_eq!(c.match_keyword("la").as_deref(), Some("LAyer"));
+        assert_eq!(c.match_keyword("lts").as_deref(), Some("ltScale"));
+        assert_eq!(c.match_keyword("s").as_deref(), Some("ltScale"));
+        assert_eq!(c.match_keyword("tr").as_deref(), Some("TRansparency"));
+        // Even when no other keyword starts with it: AutoCAD 2024 answers QDIM's `DA` with "Point or
+        // option keyword required." and PEDIT's vertex `E` with "Invalid option keyword.".
+        let q = Prompt::new("", Accept::POINT).kw(&[
+            "Continuous",
+            "Staggered",
+            "Baseline",
+            "Ordinate",
+            "Radius",
+            "Diameter",
+            "datumPoint",
+            "Edit",
+            "seTtings",
+        ]);
+        assert_eq!(q.match_keyword("da"), None);
+        assert_eq!(q.match_keyword("datump").as_deref(), Some("datumPoint"));
+        assert_eq!(q.match_keyword("p").as_deref(), Some("datumPoint"));
+        let v = Prompt::new("", Accept::TEXT).kw(&["Next", "Previous", "Break", "Insert", "Move", "Regen", "Straighten", "Tangent", "Width", "eXit"]);
+        assert_eq!(v.match_keyword("e"), None);
+        assert_eq!(v.match_keyword("ex").as_deref(), Some("eXit"));
+    }
+
+    /// The world-relative prefixes, in either order, measure the polar angle in the WCS as
+    /// `parse_point_in` does; plain relative polar input is measured in the UCS.
+    #[test]
+    fn polar_text_reads_world_relative_prefixes() {
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let angles = crate::units::AngleSettings { ucs: half_pi, ..Default::default() };
+        let (d, a) = parse_polar_text("@10<0", &angles).unwrap();
+        assert!((d - 10.0).abs() < 1e-12 && (a - half_pi).abs() < 1e-12, "{d} {a}");
+        for t in ["@*10<0", "*@10<0", " * @ 10<0", "@ *10<0"] {
+            let (d, a) = parse_polar_text(t, &angles).unwrap_or_else(|| panic!("{t}"));
+            assert!((d - 10.0).abs() < 1e-12 && a.abs() < 1e-12, "{t}: {d} {a}");
+            let p = parse_point_in(t, Vec2::ZERO, &angles, &crate::ucs::UcsFrame::WORLD).unwrap();
+            assert!(p.near(Vec2::from_angle(a) * d, 1e-9), "{t}: {p:?}");
+        }
+        // A distance is read as the typed point reads it: a fraction counts.
+        for t in ["@1/2<0", "@*1/2<0", "*@1/2<0"] {
+            let (d, _) = parse_polar_text(t, &angles).unwrap_or_else(|| panic!("{t}"));
+            assert!((d - 0.5).abs() < 1e-12, "{t}: {d}");
+        }
+        assert_eq!(parse_polar_text("*10<0", &angles), None);
+        assert_eq!(parse_polar_text("**@10<0", &angles), None);
     }
 }

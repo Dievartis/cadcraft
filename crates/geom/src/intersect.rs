@@ -14,13 +14,24 @@ pub fn line_line_infinite(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> Option<(Vec
 }
 
 /// Intersection of two finite segments.
+#[expect(clippy::many_single_char_names, reason = "Segment endpoints and parameters use conventional a/b/p/t/u geometric notation.")]
 pub fn line_line(a: &Line, b: &Line) -> Option<Vec2> {
     let (p, t, u) = line_line_infinite(a.a, a.b, b.a, b.b)?;
     let tol = 1e-9;
     ((-tol..=1.0 + tol).contains(&t) && (-tol..=1.0 + tol).contains(&u)).then_some(p)
 }
 
+/// Like [`line_line`], but the end slack is at most 1e-9 drawing units, so a huge segment (a ray or
+/// construction line clipped to a far point) does not reach past its end.
+pub fn line_line_capped(a: &Line, b: &Line) -> Option<Vec2> {
+    let (p, t, u) = line_line_infinite(a.a, a.b, b.a, b.b)?;
+    let slack = |l: &Line| 1e-9 / l.len().max(1.0);
+    let (ta, tb) = (slack(a), slack(b));
+    ((-ta..=1.0 + ta).contains(&t) && (-tb..=1.0 + tb).contains(&u)).then_some(p)
+}
+
 /// Intersections of the infinite line through `l` with a circle. Returns points with line params.
+#[expect(clippy::many_single_char_names, reason = "The line/circle quadratic uses conventional a/d/f/t mathematical notation.")]
 pub fn line_circle(l: &Line, c: &Circle) -> Vec<(Vec2, f64)> {
     let d = l.b - l.a;
     let f = l.a - c.center;

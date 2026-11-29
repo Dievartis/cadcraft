@@ -4,7 +4,8 @@
 //! fixed-length extension lines (DIMFXL/DIMFXLON), text placement (DIMTAD, DIMTVP, DIMJUST,
 //! DIMTIH/DIMTOH, DIMGAP, DIMTMOVE) and text formatting (DIMLUNIT, DIMDEC, DIMZIN, DIMRND,
 //! DIMPOST, DIMTOL/DIMLIM with DIMTZIN and DIMTOLJ, DIMALT with DIMALTU/DIMALTZ/DIMALTRND,
-//! DIMAZIN, DIMARCSYM) with its background (DIMTFILL).
+//! DIMAZIN, DIMARCSYM) with its background (DIMTFILL). DIMPOST wraps angles as well, as
+//! AutoCAD does (#1653).
 
 use cadcraft_doc::{DimKind, DimStyle, Dimension};
 use cadcraft_fonts::{MTextParams, TextFont};
@@ -66,17 +67,34 @@ pub struct DimGeometry {
 }
 
 impl DimGeometry {
-    /// `value` as the contents of a plain MTEXT (the dimension's `*D` block, its EXPLODE
-    /// pieces): the diameter sign as `%%c`, not the decoded ⌀ (U+2300), which no SHX font has,
-    /// so other programs plot nothing for it, while every font draws `%%c` (#1645). A `%`
-    /// that would run into a code is written `%%%`.
+    /// The contents of the MTEXT that stands for the dimension's text in its `*D` block and its
+    /// EXPLODE pieces: `mtext`, the formatted text the dimension itself is drawn from, so stacks,
+    /// heights and the other codes look the same there. Built from the plain `value`, a reopened
+    /// dimension (drawn from its block) showed `\S5^ ;` as `5/` at full height (#2854).
+    ///
+    /// A typed diameter sign is written `%%c`, not ⌀ (U+2300), which no SHX font has, so other
+    /// programs plot nothing for it, while every font draws `%%c` (#1645). A lone `%` right
+    /// before it is written `%%%`, so it doesn't run into that code. `%%` codes already in the
+    /// text (`%%c`, `%%d`, `%%%`) are copied whole, so they aren't escaped again; a `%%` right
+    /// before a typed sign is two literal signs and is written `%%%%%%`.
     pub fn mtext_contents(&self) -> String {
-        let mut out = String::with_capacity(self.value.len() + 2);
-        let mut chars = self.value.chars().peekable();
+        let mut out = String::with_capacity(self.mtext.len() + 2);
+        let mut chars = self.mtext.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
                 '⌀' => out.push_str("%%c"),
-                '%' if matches!(chars.peek(), Some('%' | '⌀')) => out.push_str("%%%"),
+                '%' if chars.peek() == Some(&'%') => {
+                    chars.next();
+                    if chars.peek() == Some(&'⌀') {
+                        // `%%` before a typed sign is no code: two literal signs, written
+                        // `%%%` each, so the sign's `%%c` doesn't run into them.
+                        out.push_str("%%%%%%");
+                    } else {
+                        out.push_str("%%");
+                        out.extend(chars.next());
+                    }
+                }
+                '%' if chars.peek() == Some(&'⌀') => out.push_str("%%%"),
                 c => out.push(c),
             }
         }
@@ -360,6 +378,22 @@ pub fn dimension_geometry_with(d: &Dimension, st: &DimStyle, dimscale: f64, font
         let (x, y) = (Vec2::from_angle(text_angle), Vec2::from_angle(text_angle).perp());
         let (hw, hh) = (w / 2.0 + gap, h / 2.0 + gap);
         g.text_fill = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].into_iter().map(|(px, py)| text_mid + x * px + y * py).collect();
+    }
+    // DIMGAP below 0: a frame around the text and the arc symbol over it, widened by |DIMGAP| on
+    // every side. A DIMINSPECT frame takes its place.
+    if st.text_gap < 0.0 && !g.mtext.is_empty() && d.marks.inspect.as_ref().is_none_or(|ins| ins.shape >= 2) {
+        let (w, h) = measure(&g.mtext);
+        let (x, y) = (Vec2::from_angle(text_angle), Vec2::from_angle(text_angle).perp());
+        // DIMARCSYM 1: the arc symbol's half width and how far its top is above the text's middle.
+        let arc_over =
+            (matches!(d.kind, DimKind::ArcLength) && st.arc_symbol == 1).then(|| ((w / 2.0).max(th / 2.0), h / 2.0 + gap / 2.0 + th * 0.35));
+        let (hw, top) = arc_over.map_or((w / 2.0, h / 2.0), |(half, peak)| ((w / 2.0).max(half), (h / 2.0).max(peak)));
+        let (hw, top, bottom) = (hw + gap, top + gap, h / 2.0 + gap);
+        let corners: Vec<Vec2> =
+            [(-hw, -bottom), (hw, -bottom), (hw, top), (-hw, top)].into_iter().map(|(px, py)| text_mid + x * px + y * py).collect();
+        for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            g.text_mark(vec![*a, *b]);
+        }
     }
     g.value = decode_value(&cadcraft_fonts::plain_mtext(&g.mtext));
     if !g.mtext.is_empty() {

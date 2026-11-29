@@ -5,11 +5,15 @@ use serde_json::{Value, json};
 use crate::{EngineError, Result, Session};
 
 mod table;
+#[cfg(test)]
+mod tests;
 
 const SESSION_VARS: &[&str] = &[
     "AUDITCTL",
+    "ATTREQ",
     "OSMODE",
     "OSNAPHATCH",
+    "PDFOSNAP",
     "ANNOAUTOSCALE",
     "ORTHOMODE",
     "POLARMODE",
@@ -38,6 +42,7 @@ const SESSION_VARS: &[&str] = &[
     "PLOTTRANSPARENCYOVERRIDE",
     "SELECTIONCYCLING",
     "SELECTSIMILARMODE",
+    "BVMODE",
     "OBJECTISOLATIONMODE",
     "QPMODE",
     "HIGHLIGHT",
@@ -59,17 +64,23 @@ const SESSION_VARS: &[&str] = &[
     "FILEDIA",
     "PICKADD",
     "PICKDRAG",
+    "MBUTTONPAN",
     "PICKSTYLE",
     "GRIPSIZE",
     "CURSORSIZE",
     "MAXARRAY",
+    "SPELLDICTIONARY",
     "ZOOMFACTOR",
     "MEASUREINIT",
     "LASTPOINT",
+    "AREA",
+    "PERIMETER",
+    "DISTANCE",
     "FONTALT",
     "FONTFALLBACK",
     "SAVETIME",
     "SAVEFILEPATH",
+    "ISAVEBAK",
 ];
 
 pub fn get(s: &Session, name: &str) -> Option<Value> {
@@ -78,6 +89,7 @@ pub fn get(s: &Session, name: &str) -> Option<Value> {
     let v = match n.as_str() {
         "OSMODE" => json!(st.osmode),
         "OSNAPHATCH" => json!(i32::from(st.osnaphatch)),
+        "PDFOSNAP" => json!(i32::from(st.pdfosnap)),
         // AutoCAD's values: positive on, negative off (4 = every annotative object).
         "ANNOAUTOSCALE" => json!(if st.annoautoscale { 4 } else { -4 }),
         // Paper units per drawing unit of the current annotation scale (1:50 → 0.02).
@@ -135,14 +147,20 @@ pub fn get(s: &Session, name: &str) -> Option<Value> {
         "CMDECHO" => json!(i32::from(st.cmdecho)),
         "FILEDIA" => json!(i32::from(st.filedia)),
         "PICKADD" => json!(i32::from(st.pickadd)),
+        "BVMODE" => json!(i32::from(st.bvmode)),
         "PICKDRAG" => json!(i32::from(st.pickdrag) * 2),
+        "MBUTTONPAN" => json!(i32::from(st.mbuttonpan)),
         "PICKSTYLE" => json!(st.pickstyle),
         "GRIPSIZE" => json!(st.gripsize),
         "CURSORSIZE" => json!(st.cursorsize),
         "MAXARRAY" => json!(st.maxarray),
+        "SPELLDICTIONARY" => json!(st.spelldictionary),
         "ZOOMFACTOR" => json!(st.zoomfactor),
         "MEASUREINIT" => json!(i32::from(st.measureinit)),
         "LASTPOINT" => json!([s.last_point.x, s.last_point.y, 0.0]),
+        "AREA" => json!(s.area),
+        "PERIMETER" => json!(s.perimeter),
+        "DISTANCE" => json!(s.distance),
         // Held in radians (`$ANGBASE` in DXF is in degrees); reported in degrees, like POLARANG.
         "ANGBASE" => json!(s.doc().ok()?.header.f64("ANGBASE", 0.0).to_degrees()),
         "CONSTRAINTINFER" => json!(i32::from(s.doc().ok()?.parametric.settings.infer)),
@@ -154,15 +172,27 @@ pub fn get(s: &Session, name: &str) -> Option<Value> {
         // Autosave (profile settings too).
         "SAVETIME" => json!(crate::autosave::savetime()),
         "SAVEFILEPATH" => json!(crate::autosave::savefilepath()),
-        "CMDNAMES" => json!(s.running.as_ref().map(|r| r.id.to_ascii_uppercase()).unwrap_or_default()),
+        "ISAVEBAK" => json!(i32::from(crate::autosave::isavebak())),
+        // The command a transparent one runs inside comes first, as AutoCAD gives it ("LINE'ZOOM").
+        // While a transparent command reads its input it isn't `running`, but the outer command
+        // is still suspended, and still active.
+        "CMDNAMES" => json!([&s.suspended, &s.running].into_iter().flatten().map(|r| r.id.to_ascii_uppercase()).collect::<Vec<_>>().join("'")),
         "DWGNAME" => json!(s.state().map(|d| d.title.clone()).unwrap_or_default()),
         "DBMOD" => json!(s.state().map(|d| i32::from(d.is_dirty())).unwrap_or(0)),
+        // The next handle the drawing gives out, in hex as `$HANDSEED` (the header keeps the
+        // value the file was read with, which new objects don't move): past the handles the
+        // file's own objects hold, as allocation skips them.
+        "HANDSEED" => json!(format!("{:X}", s.doc().ok()?.next_handle().0)),
         // The drawing's folder with a trailing separator ("" while it has no file); DWGTITLED is 1 once it has one.
         "DWGPREFIX" => json!(s.state().ok().and_then(|d| d.path.as_deref()).map(dwg_prefix).unwrap_or_default()),
         "DWGTITLED" => json!(s.state().map(|d| i32::from(d.path.is_some())).unwrap_or(0)),
-        "CMDACTIVE" => json!(i32::from(s.running.is_some())),
+        // 1: a command is active; 2: a transparent one, inside it.
+        "CMDACTIVE" => json!(i32::from(s.running.is_some() || s.suspended.is_some()) + 2 * i32::from(s.suspended.is_some())),
         "TILEMODE" => json!(i32::from(s.state().is_ok_and(|d| d.space.layout().is_none()))),
         "PLATFORM" => json!(std::env::consts::OS),
+        // The clock, in UTC: the workspace's chrono has no time zone support (no `clock` feature).
+        "CDATE" => json!(cdate(now_secs()?)?),
+        "DATE" => json!(julian_date(now_secs()?)?),
         "BLOCKEDITOR" => json!(i32::from(s.state().is_ok_and(|d| d.block_edit.is_some()))),
         // The template NEW/QNEW start from (a profile setting, like FONTALT; "" = none).
         "QNEWTEMPLATE" => json!(crate::cmd::file::qnew_template()),
@@ -175,6 +205,21 @@ pub fn get(s: &Session, name: &str) -> Option<Value> {
             json!([v.center.x, v.center.y, 0.0])
         }
         "VIEWSIZE" => json!(s.state().ok()?.view().height),
+        // The current UCS of the space commands act on (paper space has its own per layout),
+        // set by the UCS command.
+        "UCSNAME" | "UCSORG" | "UCSXDIR" | "UCSYDIR" | "WORLDUCS" => {
+            let (u, name) = s.ucs_named();
+            let p = |v: cadcraft_geom::Vec3| json!([v.x, v.y, v.z]);
+            match n.as_str() {
+                "UCSNAME" => json!(name),
+                "UCSORG" => p(u.origin),
+                "UCSXDIR" => p(u.x),
+                "UCSYDIR" => p(u.y),
+                _ => json!(i32::from(u.is_world())),
+            }
+        }
+        // The view twist (DVIEW TWist), in degrees counterclockwise.
+        "VIEWTWIST" => json!(s.state().ok()?.view().twist.to_degrees()),
         "EXTMIN" | "EXTMAX" => {
             let d = s.doc().ok()?;
             let e = d.extents(&s.space());
@@ -215,6 +260,35 @@ fn dwg_prefix(path: &str) -> String {
     }
 }
 
+/// Whole seconds since 1970 from the system clock (`None` for a clock set before 1970).
+#[cfg(not(target_arch = "wasm32"))]
+fn now_secs() -> Option<i64> {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_secs()).ok()
+}
+/// The web build has no clock in std (`SystemTime::now` panics there), so CDATE and DATE read nil.
+#[cfg(target_arch = "wasm32")]
+fn now_secs() -> Option<i64> {
+    None
+}
+
+/// CDATE: `secs` since 1970 as the real YYYYMMDD.HHMMSS, to the second like AutoCAD 2017 on.
+fn cdate(secs: i64) -> Option<f64> {
+    use chrono::{Datelike, Timelike};
+    let t = chrono::DateTime::from_timestamp(secs, 0)?;
+    let day = f64::from(t.year()) * 10_000.0 + f64::from(t.month() * 100 + t.day());
+    let time = f64::from(t.hour() * 10_000 + t.minute() * 100 + t.second());
+    Some(day + time / 1_000_000.0)
+}
+
+/// DATE: `secs` since 1970 as a Julian day number plus the fraction of the day since midnight
+/// (AutoCAD's form: 1998-01-01 12:00 is 2450815.5). Day 1 CE is Julian day 1_721_426.
+fn julian_date(secs: i64) -> Option<f64> {
+    use chrono::{Datelike, Timelike};
+    let t = chrono::DateTime::from_timestamp(secs, 0)?;
+    Some(f64::from(t.num_days_from_ce()) + 1_721_425.0 + f64::from(t.num_seconds_from_midnight()) / 86_400.0)
+}
+
 fn as_bool(v: &Value) -> Option<bool> {
     v.as_bool().or_else(|| v.as_i64().map(|i| i != 0)).or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()).map(|i| i != 0))
 }
@@ -242,16 +316,28 @@ const READ_ONLY: &[&str] = &[
     "CMDACTIVE",
     "TILEMODE",
     "PLATFORM",
+    "CDATE",
+    "DATE",
     "DBMOD",
+    "HANDSEED",
     "BLOCKEDITOR",
     "CTAB",
     "LASTPOINT",
+    "AREA",
+    "PERIMETER",
+    "DISTANCE",
     "VIEWCTR",
     "VIEWSIZE",
+    "VIEWTWIST",
     "EXTMIN",
     "EXTMAX",
     "UNDOCTL",
     "UNDOMARKS",
+    "UCSNAME",
+    "UCSORG",
+    "UCSXDIR",
+    "UCSYDIR",
+    "WORLDUCS",
 ];
 
 pub fn is_read_only(name: &str) -> bool {
@@ -271,6 +357,7 @@ pub fn format_angle_list(angles: &[f64]) -> String {
     angles.iter().map(|a| format!("{}", (a.to_degrees() * 1e6).round() / 1e6)).collect::<Vec<_>>().join(";")
 }
 
+/// Set a system variable, refusing values out of its range and folders the automation roots can't hold.
 pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
     let n = name.trim().to_ascii_uppercase();
     if is_read_only(&n) {
@@ -279,10 +366,13 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
     let bad = || EngineError::BadParams { cmd: "setvar".into(), msg: format!("invalid value for {n}") };
     let st = &mut s.settings;
     match n.as_str() {
-        "OSMODE" => st.osmode = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(bad)? as u32 & 0x7fff,
+        "OSMODE" => {
+            st.osmode = v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).filter(|x| *x <= 0x7fff).ok_or_else(bad)? as u32
+        }
         // The `color` command's input: ByLayer, ByBlock, a name, an index or a true colour.
         "CECOLOR" => crate::cmd::set_current_color_value(s, v).ok_or_else(bad)?,
         "OSNAPHATCH" => st.osnaphatch = as_bool(v).ok_or_else(bad)?,
+        "PDFOSNAP" => st.pdfosnap = small(v, 1).ok_or_else(bad)? == 1,
         "ANNOAUTOSCALE" => st.annoautoscale = as_i(v).filter(|i| (-4..=4).contains(i)).ok_or_else(bad)? > 0,
         // A scale of the drawing's list; ANNOAUTOSCALE adds it to the annotative objects.
         "CANNOSCALE" => crate::cmd::annoscale::set_current(s, v.as_str().ok_or_else(bad)?)?,
@@ -353,10 +443,16 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
         "CMDECHO" => st.cmdecho = small(v, 1).ok_or_else(bad)? == 1,
         "FILEDIA" => st.filedia = small(v, 1).ok_or_else(bad)? == 1,
         "PICKADD" => st.pickadd = as_bool(v).ok_or_else(bad)?,
+        "BVMODE" => {
+            st.bvmode = as_bool(v).ok_or_else(bad)?;
+            s.refresh_block_visibility()?;
+        }
         "PICKDRAG" => st.pickdrag = as_i(v).filter(|b| matches!(b, 0 | 2)).map(|b| b == 2).ok_or_else(bad)?,
+        "MBUTTONPAN" => st.mbuttonpan = small(v, 1).ok_or_else(bad)? == 1,
         "PICKSTYLE" => st.pickstyle = as_i(v).filter(|b| (0..=3).contains(b)).and_then(|b| u8::try_from(b).ok()).ok_or_else(bad)?,
         "GRIPSIZE" => st.gripsize = as_f64(v).ok_or_else(bad)?.clamp(1.0, 255.0),
         "CURSORSIZE" => st.cursorsize = as_f64(v).ok_or_else(bad)?.clamp(1.0, 100.0),
+        "SPELLDICTIONARY" => st.spelldictionary = v.as_str().filter(|p| p.len() <= 4096 && !p.contains('\0')).ok_or_else(bad)?.trim().to_string(),
         "MAXARRAY" => st.maxarray = as_f64(v).ok_or_else(bad)?.clamp(100.0, 10_000_000.0) as u64,
         "ZOOMFACTOR" => st.zoomfactor = as_i(v).filter(|z| (3..=100).contains(z)).ok_or_else(bad)? as u32,
         "MEASUREINIT" => st.measureinit = small(v, 1).ok_or_else(bad)? == 1,
@@ -365,7 +461,12 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
         "SAVETIME" => crate::autosave::set_savetime(
             as_f64(v).filter(|m| *m >= 0.0 && *m <= f64::from(crate::autosave::MAX_SAVETIME)).ok_or_else(bad)?.round() as u32,
         ),
+        // A folder autosave and recovery would use without any further check.
+        "SAVEFILEPATH" if crate::file_access::current().is_some() => {
+            return Err(EngineError::Other("SAVEFILEPATH cannot be changed under the automation roots".into()));
+        }
         "SAVEFILEPATH" => crate::autosave::set_savefilepath(v.as_str().ok_or_else(bad)?),
+        "ISAVEBAK" => crate::autosave::set_isavebak(as_bool(v).ok_or_else(bad)?),
         // A number is in degrees; text is an angle typed in AUNITS (SETVAR at the command line).
         "ANGBASE" => {
             let a = match v {
@@ -374,6 +475,15 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
             };
             let a = a.filter(|a| a.is_finite()).ok_or_else(bad)?;
             s.doc_mut()?.header.set_f64("ANGBASE", cadcraft_geom::norm_angle(a));
+        }
+        // Whole numbers inside the range UNITS clamps to.
+        "LUNITS" | "LUPREC" | "AUNITS" | "AUPREC" => {
+            let (_, lo, hi) = crate::cmd::UNIT_RANGES.iter().find(|(k, ..)| k.eq_ignore_ascii_case(&n)).copied().ok_or_else(bad)?;
+            let i = as_i(v)
+                .or_else(|| as_f64(v).filter(|f| f.fract() == 0.0 && f.abs() < 1e15).map(|f| f as i64))
+                .filter(|i| (lo..=hi).contains(i))
+                .ok_or_else(bad)?;
+            s.doc_mut()?.header.set_i64(&n, i);
         }
         "CONSTRAINTINFER" => s.doc_mut()?.parametric.settings.infer = as_bool(v).ok_or_else(bad)?,
         _ => {
@@ -386,6 +496,13 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
                 let mut st = d.dim_style(&d.header.str("DIMSTYLE", "Standard")).cloned().unwrap_or_default();
                 if !st.apply_fields(&serde_json::Map::from_iter([((*field).to_string(), v.clone())])).is_empty() {
                     return Err(bad());
+                }
+                // A real style field (DIMJOGANG, DIMSCALE...) is a real variable, even set to a
+                // whole number first, so a later fraction still fits. It takes the value the style
+                // took.
+                if let Some(f) = serde_json::to_value(&st).ok().and_then(|j| j.get(*field).filter(|f| f.is_f64()).and_then(|f| f.as_f64())) {
+                    d.header.set_f64(&n, f);
+                    return Ok(());
                 }
             }
             let val = match v {
@@ -405,7 +522,7 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
             // Keep the header type stable for known numeric vars.
             match d.header.get(&n) {
                 Some(cadcraft_doc::HVal::Real(_)) => {
-                    d.header.set_f64(&n, val.as_f64().ok_or_else(bad)?);
+                    d.header.set_f64(&n, val.as_f64().filter(|f| f.is_finite()).ok_or_else(bad)?);
                     return Ok(());
                 }
                 Some(cadcraft_doc::HVal::Int(_)) => {
@@ -442,11 +559,6 @@ pub fn set(s: &mut Session, name: &str, v: &Value) -> Result<()> {
 
 pub fn list(s: &Session) -> Value {
     let mut m = serde_json::Map::new();
-    for n in SESSION_VARS {
-        if let Some(v) = get(s, n) {
-            m.insert((*n).to_string(), v);
-        }
-    }
     if let Ok(d) = s.doc() {
         for (k, v) in &d.header.vars {
             if matches!(k.as_str(), "ANGBASE" | "SNAPUNIT" | "GRIDUNIT" | "CECOLOR") {
@@ -454,6 +566,13 @@ pub fn list(s: &Session) -> Value {
             } else if !k.starts_with("CADCRAFT_") {
                 m.insert(k.clone(), serde_json::to_value(v).unwrap_or(Value::Null));
             }
+        }
+    }
+    // The session's values last: a drawing's header can carry the same names (ORTHOMODE,
+    // LWDISPLAY, an AREA), and `get` reads the session's.
+    for n in SESSION_VARS {
+        if let Some(v) = get(s, n) {
+            m.insert((*n).to_string(), v);
         }
     }
     table::list(s, &mut m);

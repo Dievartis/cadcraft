@@ -3,7 +3,10 @@ use super::display::append;
 use super::display::{DisplayList, Kind, NO_LAYER, PlotText, VIEWPORT_CONTENT};
 use super::draw::entity;
 use super::viewports::{MAX_VIEWPORTS, viewport};
-use super::{Bounds2, Builder, Color, Ctx, Drawing, Entity, EntityKind, Handle, Lineweight, Mat3, Space, Vec2, paper, pen, plotstyle, point};
+use super::{
+    Bounds2, Builder, Color, Ctx, Drawing, Entity, EntityKind, Handle, Lineweight, MAX_DISPLAY_POINTS, Mat3, Space, Vec2, paper, pen, plotstyle,
+    point,
+};
 
 /// Build options.
 #[derive(Clone, Debug)]
@@ -15,8 +18,15 @@ pub struct Options {
     pub min_dash: f64,
     /// Draw text (off for very coarse previews).
     pub text: bool,
+    /// Draw lines with their linetypes. Off, every line is drawn whole and continuous, as picking
+    /// sees it: a dashed line is hit across its gaps, and a small pattern on a long line makes
+    /// millions of dashes.
+    pub linetypes: bool,
     /// Highlighted (selected) handles are not special here; the canvas overlays them.
     pub fill: bool,
+    /// Draw the lines and dots of hatch patterns. Off, a hatch is only its fill (a solid one) and its background: what picking and boundary tracing
+    /// want, since a pattern's lines are not the object's own outline and a slab's diagonal hatch would cut the room it covers into pieces.
+    pub patterns: bool,
     pub lineweights: bool,
     /// Height of the visible area in world units of the space being built. Relative point
     /// sizes (`PDSIZE` <= 0) are a percentage of it; 0 = the height of the space's extents.
@@ -30,6 +40,9 @@ pub struct Options {
     /// Draw objects with their transparency ([`DPrim::transparency`]). Off by default: the screen
     /// follows TRANSPARENCYDISPLAY, plots the page setup's "Plot transparency".
     pub transparency: bool,
+    /// A build for the interactive canvas: objects on locked layers fade by LAYLOCKFADECTL,
+    /// whatever [`Options::transparency`] says. Off by default, so plots and exports never fade.
+    pub on_screen: bool,
     /// A layout viewport whose model-space contents are left out (its border is still drawn):
     /// the canvas draws the active viewport's contents itself, see [`viewport_content`].
     pub skip_viewport: Option<Handle>,
@@ -52,13 +65,16 @@ impl Default for Options {
             tolerance: 0.001,
             min_dash: 0.0,
             text: true,
+            linetypes: true,
             fill: true,
+            patterns: true,
             lineweights: false,
             view_height: 0.0,
             plot_style_table: None,
             view: None,
             skip_viewport: None,
             transparency: false,
+            on_screen: false,
             cancel: None,
         }
     }
@@ -94,19 +110,42 @@ pub(crate) fn top_ctx<'a>(d: &'a Drawing, xf: Mat3, top: Handle, frozen: &'a [St
 }
 
 fn build_space(d: &Drawing, space: &Space, opts: &Options, plotting: bool) -> DisplayList {
+    build_space_within(d, space, opts, plotting, MAX_DISPLAY_POINTS)
+}
+
+/// [`build_space`] holding at most `max_points` points.
+pub(crate) fn build_space_within(d: &Drawing, space: &Space, opts: &Options, plotting: bool, max_points: usize) -> DisplayList {
     let opts = &with_point_view(d, space, opts);
     let styler = style_table(d, space, opts, plotting).map(|t| plotstyle::Styler::new(d, t));
-    let mut b = Builder { list: DisplayList::default(), opts, plotting, styles: styler.as_ref(), named: None, shared_budget: None, transparency: 0 };
+    let points = std::sync::atomic::AtomicUsize::new(0);
+    let mut b = Builder {
+        list: DisplayList::default(),
+        opts,
+        plotting,
+        styles: styler.as_ref(),
+        named: None,
+        shared_budget: None,
+        transparency: 0,
+        points: &points,
+        max_points,
+    };
     if let Space::Paper(name) = space {
         b.list.sheet = paper::sheet(d, name);
     }
     if let Some(store) = d.space(space) {
         let paper = matches!(space, Space::Paper(_));
         #[cfg(not(target_arch = "wasm32"))]
-        if !paper && !plotting && b.styles.is_none() && store.len() >= 2 * PARALLEL_CHUNK {
-            build_parallel(&mut b, d, store);
+        if !paper
+            && !plotting
+            && b.styles.is_none()
+            && store.len() >= 2 * PARALLEL_CHUNK
+            && let Some(parts) = build_parallel(&b, d, store)
+        {
+            join(&mut b.list, parts);
             return b.list;
         }
+        // Otherwise (and when the parallel build ran out of block budget) one thread builds the
+        // space in drawing order.
         let mut viewports = 0usize;
         for e in store.iter() {
             if paper && let EntityKind::Viewport(vp) = &e.kind {
@@ -134,33 +173,61 @@ fn build_space(d: &Drawing, space: &Space, opts: &Options, plotting: bool) -> Di
 pub(crate) const PARALLEL_CHUNK: usize = 256;
 
 /// Build model space for the screen on all cores: the entities are split into chunks built
-/// side by side, then joined in drawing order, so the list is the same as a one-thread build.
-/// The canvas rebuilds the whole list at every 2x zoom step (in the background since zooming
-/// stopped blocking the UI) and after every edit; one core made both slow on real drawings. Plots, layouts and plot styles keep the one-thread
-/// path (they run once, and their pens and per-primitive layers are built along the way).
+/// side by side, then joined in drawing order ([`join`]), so the list is the same as a one-thread
+/// build. The canvas rebuilds the whole list at every 2x zoom step (in the background since
+/// zooming stopped blocking the UI) and after every edit; one core made both slow on real
+/// drawings. Plots, layouts and plot styles keep the one-thread path (they run once, and their
+/// pens and per-primitive layers are built along the way).
+///
+/// The chunks share one block-expansion budget ([`crate::MAX_BLOCK_EXPANSION`]). When it runs
+/// out, it runs out in whichever chunks the threads happened to reach first, so each rebuild
+/// would leave out different blocks and zooming would make blocks come and go (#2773). That case
+/// returns `None`, and the caller builds again on one thread, which spends the budget in drawing
+/// order and so leaves out the same objects, the last ones, every time. Only a drawing past the
+/// budget pays for the second build.
 #[cfg(not(target_arch = "wasm32"))]
-fn build_parallel(b: &mut Builder, d: &Drawing, store: &cadcraft_doc::EntityStore) {
+fn build_parallel(b: &Builder<'_>, d: &Drawing, store: &cadcraft_doc::EntityStore) -> Option<Vec<DisplayList>> {
     use rayon::prelude::*;
+    let (opts, points, max_points) = (b.opts, b.points, b.max_points);
+    let spent = points.load(std::sync::atomic::Ordering::Relaxed);
     let ents: Vec<&std::sync::Arc<Entity>> = store.iter().collect();
     let budget = std::sync::atomic::AtomicUsize::new(0);
-    let (opts, plotting) = (b.opts, b.plotting);
     let parts: Vec<DisplayList> = ents
         .par_chunks(PARALLEL_CHUNK)
         .map(|chunk| {
-            let mut part =
-                Builder { list: DisplayList::default(), opts, plotting, styles: None, named: None, shared_budget: Some(&budget), transparency: 0 };
+            let mut part = Builder {
+                list: DisplayList::default(),
+                opts,
+                plotting: false,
+                styles: None,
+                named: None,
+                shared_budget: Some(&budget),
+                transparency: 0,
+                points,
+                max_points,
+            };
             for e in chunk {
                 entity(&mut part, &top_ctx(d, Mat3::IDENTITY, e.handle, &[], &[]), e);
             }
             part.list
         })
         .collect();
-    // One allocation per array for the joined list.
-    b.list.prims.reserve(parts.iter().map(|p| p.prims.len()).sum());
-    b.list.verts.reserve(parts.iter().map(|p| p.verts.len()).sum());
-    b.list.tris.reserve(parts.iter().map(|p| p.tris.len()).sum());
+    if parts.iter().any(|p| p.truncated) {
+        // The caller builds again on one thread: the points the parts charged are not spent.
+        points.store(spent, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    }
+    Some(parts)
+}
+
+/// Append `parts`, built side by side, to `list` in their order, with one allocation per array.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn join(list: &mut DisplayList, parts: Vec<DisplayList>) {
+    list.prims.reserve(parts.iter().map(|p| p.prims.len()).sum());
+    list.verts.reserve(parts.iter().map(|p| p.verts.len()).sum());
+    list.tris.reserve(parts.iter().map(|p| p.tris.len()).sum());
     for part in parts {
-        append(&mut b.list, part);
+        append(list, part);
     }
 }
 
@@ -200,7 +267,18 @@ pub fn build_entities<'a, I: IntoIterator<Item = &'a Entity>>(d: &Drawing, ents:
     } else {
         opts
     };
-    let mut b = Builder { list: DisplayList::default(), opts, plotting: false, styles: None, named: None, shared_budget: None, transparency: 0 };
+    let points = std::sync::atomic::AtomicUsize::new(0);
+    let mut b = Builder {
+        list: DisplayList::default(),
+        opts,
+        plotting: false,
+        styles: None,
+        named: None,
+        shared_budget: None,
+        transparency: 0,
+        points: &points,
+        max_points: MAX_DISPLAY_POINTS,
+    };
     for e in ents {
         entity(&mut b, &top_ctx(d, Mat3::IDENTITY, e.handle, &[], &[]), e);
     }

@@ -5,13 +5,14 @@ use cadcraft_color::Rgb;
 use cadcraft_doc::Handle;
 use cadcraft_engine::Input;
 use cadcraft_engine::snap::{self, SnapHit};
-use cadcraft_geom::{Bounds2, Vec2};
+use cadcraft_geom::{Bounds2, Mat3, Vec2};
 use cadcraft_render::{DisplayList, Kind};
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 
 use crate::CadApp;
 use crate::theme::Tokens;
 
+mod area_fill;
 mod cursor;
 mod cycle;
 mod draw;
@@ -20,21 +21,24 @@ mod grid;
 mod grips;
 mod list;
 mod pick;
+mod press;
 mod viewport;
 mod widgets;
 
+use area_fill::{AreaPreviewCache, area_preview_fill};
 use cursor::{draw_crosshair, draw_snap_marker, draw_tracking, effective_point, override_cursor};
-use cycle::{CycleList, cycle_badge, cycle_click, cycle_list, over_canvas_menu, shift_space_cycle};
+pub(crate) use cycle::over_canvas_menu;
+use cycle::{CycleList, cycle_badge, cycle_click, cycle_list, shift_space_cycle};
 pub(crate) use draw::{Look, draw_highlight, draw_list};
-use draw::{draw_drag_gpu, draw_highlight_gpu, draw_list_gpu, list_mesh_key, selection_area_fill};
+use draw::{dashed_polygon, dashed_rect, draw_drag_gpu, draw_highlight_gpu, draw_list_gpu, draw_list_with_pages, list_mesh_key, selection_area_fill};
 use dyn_boxes::dynamic_input;
 pub(crate) use dyn_boxes::length_units;
 use grid::draw_grid;
 use grips::{click_grip, grip_at, grip_menu, grip_options, grip_rect};
-use list::{PrimIndex, ensure_list, rebuilt_preview};
+use list::{OnlyList, PrimIndex, ensure_list, note_truncated, rebuilt_preview};
 #[cfg(test)]
 use list::{preview_options, prims_of};
-use pick::{edit_text_at, hatch_at, wheel_zoom_points};
+use pick::{edit_table_cell_at, edit_text_at, hatch_at, insert_at, parametric_at, titleblock_at, wheel_zoom_points};
 #[cfg(test)]
 use viewport::viewport_highlight_tolerance;
 use viewport::{VpContent, VpHighlight, draw_vp_content, ensure_vp_content};
@@ -47,19 +51,45 @@ pub struct Xf {
     pub center: Vec2,
     /// Pixels (points) per drawing unit.
     pub scale: f64,
+    /// The view twist (radians counterclockwise, `cadcraft_engine::View::twist`): the drawing
+    /// appears turned by it about `center`. 0 for paper space.
+    pub twist: f64,
 }
 
 impl Xf {
+    /// A world offset from `center` in the screen's frame (y up): turned by the twist.
+    fn turn(&self, v: Vec2) -> Vec2 {
+        if self.twist == 0.0 { v } else { v.rotate(self.twist) }
+    }
     pub fn to_screen(&self, p: Vec2) -> Pos2 {
         let c = self.rect.center();
-        pos2(c.x + ((p.x - self.center.x) * self.scale) as f32, c.y - ((p.y - self.center.y) * self.scale) as f32)
+        let q = self.turn(p - self.center);
+        pos2(c.x + (q.x * self.scale) as f32, c.y - (q.y * self.scale) as f32)
     }
     pub fn to_world(&self, p: Pos2) -> Vec2 {
         let c = self.rect.center();
-        Vec2::new(self.center.x + f64::from(p.x - c.x) / self.scale, self.center.y - f64::from(p.y - c.y) / self.scale)
+        self.center + self.screen_delta_to_world(p - c)
     }
+    /// The world offset a screen offset `d` (points, y down) covers: a pan moves the view by it.
+    pub fn screen_delta_to_world(&self, d: egui::Vec2) -> Vec2 {
+        let q = Vec2::new(f64::from(d.x) / self.scale, -f64::from(d.y) / self.scale);
+        if self.twist == 0.0 { q } else { q.rotate(-self.twist) }
+    }
+    /// The world box holding everything on screen (in a twisted view, the box of the rect's
+    /// four corners).
     pub fn world_bounds(&self) -> Bounds2 {
-        Bounds2::new(self.to_world(self.rect.left_bottom()), self.to_world(self.rect.right_top()))
+        let r = self.rect;
+        Bounds2::from_points([r.left_bottom(), r.right_top(), r.left_top(), r.right_bottom()].map(|p| self.to_world(p)))
+    }
+    /// The GPU transform ([`crate::gpu::CanvasCallback::xform`]) that draws vertex data built at
+    /// `origin`, moved by `m` (a drag; [`Mat3::IDENTITY`] for the drawing), in this view: the
+    /// shader takes `L·p + e + (origin − center)` to the screen frame, which must be
+    /// `R(m(origin + p) − center)` with `R` the twist, so `L = R·m` and
+    /// `e = R(m(origin) − center) − (origin − center)`.
+    pub(crate) fn gpu_xform(&self, origin: Vec2, m: Mat3) -> [f32; 6] {
+        let (a, b) = (self.turn(Vec2::new(m.a, m.b)), self.turn(Vec2::new(m.c, m.d)));
+        let e = self.turn(m.apply(origin) - self.center) - (origin - self.center);
+        [a.x as f32, a.y as f32, b.x as f32, b.y as f32, e.x as f32, e.y as f32]
     }
 }
 
@@ -75,6 +105,11 @@ fn same_content(a: &ListKey, b: &ListKey) -> bool {
 #[derive(Default)]
 pub struct CanvasState {
     pub list: Option<DisplayList>,
+    /// AREA's fixed selected-edge validation, reused across cursor movements.
+    area_preview_cache: AreaPreviewCache,
+    /// The font set the list was drawn with ([`cadcraft_fonts::ttf::generation`] and
+    /// [`cadcraft_fonts::shx::generation`]): a new font folder redraws the text.
+    font_generation: u64,
     key: ListKey,
     /// The area `list` was built for (hatch patterns exist only inside it); a view leaving it
     /// rebuilds the list.
@@ -109,11 +144,16 @@ pub struct CanvasState {
     vp_hover: VpHighlight,
     /// Model space seen through the active MSPACE viewport (see [`VpContent`]).
     vp: VpContent,
+    /// What a running command shows in place of the drawing (see [`OnlyList`]).
+    only: OnlyList,
     /// Indices of infinite-line primitives in `list` (drawn on the CPU in GPU mode).
     infinite: Vec<usize>,
     /// Milliseconds spent converting the display list to vertex data (last rebuild).
     pub mesh_ms: f64,
     pub rect: Option<Rect>,
+    /// The pointer is over the drawing area, where the drawn crosshair is the pointer and the system cursor is hidden.
+    /// `show` sets it each frame; the app hides and shows the system cursor to match.
+    pub hide_system_cursor: bool,
     pub xf: Option<Xf>,
     pub hover: Option<Handle>,
     pub snap: Option<SnapHit>,
@@ -133,7 +173,7 @@ pub struct CanvasState {
     /// A GRIP edit was running last frame (its grips go cold when it ends).
     grip_editing: bool,
     /// The grip whose menu (Stretch, Add Vertex, Lengthen…) a right-click opened.
-    grip_menu: Option<(Handle, usize)>,
+    pub(crate) grip_menu: Option<(Handle, usize)>,
     /// Dynamic block grips of the selection (cached), the one being dragged, and the list grip
     /// whose choices are open (and whether it opened this frame).
     pub(crate) dyn_grips: crate::dyngrips::Cache,
@@ -145,13 +185,20 @@ pub struct CanvasState {
     pub build_ms: f64,
     pub draw_ms: f64,
     hover_at: Option<Pos2>,
+    /// The layers frozen in the active viewport when the object and the cycling badge under the
+    /// cursor were last worked out ([`cadcraft_engine::DocState::viewport_frozen`]).
+    hover_frozen: Vec<String>,
     /// Constraint glyphs for the parametric overlay (cached per drawing revision).
     pub param: crate::parametric::Cache,
-    /// A selection window opened by a press-and-drag, to close where the button is let go.
-    drag_window: bool,
+    /// The primary-button press being held, when it was acted on (see [`press`]).
+    press: Option<press::Press>,
     /// The right-click that opened the shortcut menu held Shift or Ctrl: it is the object snap
     /// menu ([`crate::context_menu`]).
     pub snap_menu: bool,
+    /// The number (in the session's count of commands) of the INSERT the Blocks palette started
+    /// and is placing: a quick right-click at its insertion point cancels it
+    /// ([`right_click_cancels_placing`]).
+    pub palette_insert: Option<u64>,
     /// Tab was pressed over a snap marker: show the next candidate ([`SnapCycle`]).
     pub snap_tab: bool,
     pub snap_cycle: Option<SnapCycle>,
@@ -165,6 +212,11 @@ pub struct CanvasState {
     hover_cycle: Option<(Pos2, Vec<Handle>, usize)>,
     /// What the cycling list and the Shift+Space highlight were made for (see [`CycleKey`]).
     cycle_key: Option<CycleKey>,
+    /// The drawing (its state's `uid`) whose display list was last said to leave block contents
+    /// out ([`list::note_truncated`]): said once per drawing, not at every rebuild.
+    truncation_noted: Option<u64>,
+    /// PDF underlay pages read for the canvas.
+    pub(crate) underlays: underlay::Cache,
 }
 
 /// The command, prompt, drawing (and its revision) and view that the objects under the cursor
@@ -242,6 +294,7 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
     let inside = p.hover_pos.is_some_and(|at| nav.rect.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id()) && nav.response.hovered());
     let on_menu = p.hover_pos.is_some_and(|at| over_canvas_menu(app, at));
     app.session.ctrl_down = p.mods.ctrl;
+    app.session.shift_down = p.mods.shift;
     ui.input(|i| {
         for event in &i.raw.events {
             if let egui::Event::MouseWheel { unit, .. } = event {
@@ -249,10 +302,19 @@ fn navigate_canvas(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>) ->
             }
         }
     });
-    handle_scroll_zoom(app, ui, nav, inside);
+    // The wheel over a menu the canvas paints (a long options menu) scrolls the menu, not the view.
+    handle_scroll_zoom(app, ui, nav, inside && !on_menu);
     handle_button_navigation(app, nav, inside);
     if nav.response.dragged_by(egui::PointerButton::Primary) && app.session.realtime_zoom_active() {
         let _ = app.session.realtime_zoom(f64::from(nav.response.drag_delta().y));
+    }
+    // PAN (realtime): the drawing follows a left-button drag. Only a drag that started on the
+    // current tile pans it: the canvas response covers every tile, and a drag from another one
+    // would move this one's view.
+    let pressed_here = ui.input(|i| i.pointer.press_origin()).is_some_and(|at| nav.rect.contains(at));
+    if pressed_here && nav.response.dragged_by(egui::PointerButton::Primary) && app.session.realtime_pan_active() {
+        let d = nav.response.drag_delta();
+        let _ = app.session.realtime_pan(f64::from(d.x), f64::from(d.y));
     }
     if p.pressed_primary
         && let Some(at) = p.hover_pos
@@ -277,8 +339,9 @@ fn handle_scroll_zoom(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>,
     {
         let view = st.view();
         st.set_view_quiet(cadcraft_engine::View {
-            center: view.center - Vec2::new(f64::from(p.scroll.x) / nav.xf.scale, -f64::from(p.scroll.y) / nav.xf.scale),
+            center: view.center - nav.xf.screen_delta_to_world(p.scroll),
             height: view.height,
+            twist: view.twist,
         });
     }
     let opts = ui.ctx().options(|o| o.input_options);
@@ -293,15 +356,37 @@ fn handle_scroll_zoom(app: &mut CadApp, ui: &mut egui::Ui, nav: &Navigation<'_>,
         let _ = app.session.zoom_about(factor, about);
     }
     let pinch = ui.input(|i| crate::animation::zoom_delta(i, &opts, app.shows_animations()));
+    // A touch-screen pinch zooms about the fingers, not the (virtual) mouse crosshair.
+    let pinch_centre = ui.input(|i| i.multi_touch().map(|t| t.center_pos)).filter(|at| nav.rect.contains(*at));
+    // Fingers that landed off the canvas (on a panel, a menu) belong there, wherever they move.
+    let touch_elsewhere = app.touch.passing();
     if inside
+        && !touch_elsewhere
         && (pinch - 1.0).abs() > 1e-4
-        && let Some(at) = p.hover_pos
+        && let Some(at) = pinch_centre.or(p.hover_pos)
     {
         let _ = app.session.zoom_about(f64::from(pinch), nav.xf.to_world(at));
+    }
+    // Two fingers pan with their midpoint; one finger drives the crosshair ([`crate::touch`]).
+    // Only under the virtual mouse: elsewhere the first finger is already a left drag.
+    if app.touch.gesturing()
+        && let Some(touch) = ui.input(|i| i.multi_touch())
+        && nav.rect.contains(touch.center_pos)
+        && touch.translation_delta != egui::Vec2::ZERO
+        && let Ok(st) = app.session.state_mut()
+    {
+        let view = st.view();
+        st.set_view_quiet(cadcraft_engine::View { center: view.center - nav.xf.screen_delta_to_world(touch.translation_delta), ..view });
     }
 }
 
 fn handle_button_navigation(app: &mut CadApp, nav: &Navigation<'_>, inside: bool) {
+    // MBUTTONPAN 0: the middle button opens the object snap menu instead (and with panning goes
+    // the double click's Zoom Extents), so it never moves the view.
+    if !app.session.settings.mbuttonpan {
+        app.canvas.pan_last = None;
+        return;
+    }
     let p = nav.pointer;
     let middle_pressed = nav.response.ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
     let focused = nav.response.ctx.input(|i| i.focused);
@@ -315,8 +400,9 @@ fn handle_button_navigation(app: &mut CadApp, nav: &Navigation<'_>, inside: bool
             if let Ok(st) = app.session.state_mut() {
                 let view = st.view();
                 st.set_view_quiet(cadcraft_engine::View {
-                    center: view.center - Vec2::new(f64::from(delta.x) / nav.xf.scale, -f64::from(delta.y) / nav.xf.scale),
+                    center: view.center - nav.xf.screen_delta_to_world(delta),
                     height: view.height,
+                    twist: view.twist,
                 });
             }
         }
@@ -348,6 +434,51 @@ struct CanvasPaint<'a> {
     raw_world: Option<Vec2>,
 }
 
+/// Other participants' cursors in the space being shown.
+///
+/// Presence is ephemeral (ADR-0006): a dot, a ring and a name, redrawn every frame from the last
+/// message; a cursor in another space or outside the view is not drawn.
+fn paint_presence(app: &crate::CadApp, painter: &egui::Painter, xf: &Xf, rect: Rect) {
+    let Ok(state) = app.session.state() else { return };
+    for (actor, presence) in &app.remote_presence {
+        if presence.space != state.space {
+            continue;
+        }
+        let Some(cursor) = presence.cursor else { continue };
+        let at = xf.to_screen(Vec2::new(cursor[0], cursor[1]));
+        if !rect.contains(at) {
+            continue;
+        }
+        let color = presence_color(actor);
+        painter.circle_filled(at, 4.0, color);
+        painter.circle_stroke(at, 7.0, Stroke::new(1.5, color));
+        painter.text(at + vec2(10.0, -10.0), egui::Align2::LEFT_BOTTOM, actor, egui::FontId::proportional(12.0), color);
+    }
+}
+
+/// A stable, readable colour per participant: the same name always gets the same hue.
+fn presence_color(actor: &str) -> Color32 {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in actor.bytes() {
+        hash = (hash ^ u32::from(byte)).wrapping_mul(16_777_619);
+    }
+    let hue = (hash % 360) as f32 / 60.0;
+    let (saturation, value) = (0.72_f32, 0.95_f32);
+    let c = value * saturation;
+    let x = c * (1.0 - ((hue % 2.0) - 1.0).abs());
+    let m = value - c;
+    let (r, g, b) = match hue as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let channel = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(channel(r), channel(g), channel(b))
+}
+
 fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle], preview_look: Look, selection_look: Option<Look>) {
     let app = &mut *frame.app;
     let painter = frame.painter;
@@ -362,16 +493,47 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
     // The active viewport's contents, drawn apart from the layout's list, under its own objects.
     // `masked`: its outline is in the stencil buffer this frame.
     let mut masked = false;
-    if let Some(f) = ensure_vp_content(app, &xf_paper, ui.ctx()) {
-        let gpu = app.canvas.gpu.is_some();
-        let clipped = painter.with_clip_rect(f.on_screen.intersect(rect));
-        draw_vp_content(&mut app.canvas.vp, gpu, &clipped, &f, &xf_paper, bg, app.session.settings.lwdisplay);
-        masked = gpu && f.outline.is_some();
-    }
-    if app.canvas.gpu.is_some() {
-        draw_list_gpu(&mut app.canvas, painter, &xf_paper, bg, app.session.settings.lwdisplay);
-    } else if let Some(list) = &app.canvas.list {
-        draw_list(painter, &xf_paper, list, bg, app.session.settings.lwdisplay);
+    if let Some(only) = app.session.display_only() {
+        // A command that shows only some objects while it runs (DVIEW's preview set): those,
+        // in the view being changed (inside the active viewport, clipped to it).
+        let clip = active_vp.as_ref().map_or(rect, |vp| {
+            Rect::from_two_pos(
+                xf_paper.to_screen(Vec2::new(vp.center.x - vp.width / 2.0, vp.center.y + vp.height / 2.0)),
+                xf_paper.to_screen(Vec2::new(vp.center.x + vp.width / 2.0, vp.center.y - vp.height / 2.0)),
+            )
+            .intersect(rect)
+        });
+        if let Ok(st) = app.session.state() {
+            // A clipped viewport's outline, in the model units the preview is built in.
+            let outline =
+                active_vp.as_ref().zip(active_clip.as_ref()).map(|(vp, c)| c.polygon().iter().map(|q| vp.paper_to_model(*q)).collect::<Vec<_>>());
+            app.canvas.only.update(st, &only, scale, outline.as_deref());
+        }
+        draw_list(&painter.with_clip_rect(clip), &xf, &app.canvas.only.list, bg, app.session.settings.lwdisplay);
+    } else {
+        if let Some(f) = ensure_vp_content(app, &xf_paper, ui.ctx()) {
+            let gpu = app.canvas.gpu.is_some();
+            let clipped = painter.with_clip_rect(f.on_screen.intersect(rect));
+            // Its PDF underlays' pages, clipped to a clipped viewport's outline (in list units: the
+            // list moves with the viewport's view, see `vp_motion`).
+            let lus = app.canvas.vp.list.underlays.clone();
+            let outline = f.outline.as_ref().and_then(|o| {
+                let (k, b) = app.canvas.vp.motion.unwrap_or((1.0, Vec2::ZERO));
+                let pts: Vec<Vec2> = o.iter().map(|q| (*q - b) / k).collect();
+                cadcraft_render::clip::PolyClip::new(&pts)
+            });
+            let pages = underlay::shapes(app, &clipped, &f.xf, underlay::Scope::Viewport, &lus, outline.as_ref(), bg);
+            draw_vp_content(&mut app.canvas.vp, gpu, &clipped, &f, &xf_paper, pages, bg, app.session.settings.lwdisplay);
+            masked = gpu && f.outline.is_some();
+        }
+        // PDF underlays' pages, each at its place in the drawing order.
+        let lus = app.canvas.list.as_ref().map(|l| l.underlays.clone()).unwrap_or_default();
+        let pages = underlay::shapes(app, painter, &xf_paper, underlay::Scope::Main, &lus, None, bg);
+        if app.canvas.gpu.is_some() {
+            draw_list_gpu(&mut app.canvas, painter, &xf_paper, pages, bg, app.session.settings.lwdisplay);
+        } else if let Some(list) = &app.canvas.list {
+            draw_list_with_pages(painter, &xf_paper, list, pages, bg, app.session.settings.lwdisplay);
+        }
     }
     if let Some(vp) = &active_vp {
         // The active viewport: a heavy border, highlights in model units clipped to it.
@@ -454,13 +616,7 @@ fn paint_content_highlights(frame: &mut CanvasPaint<'_>, bg: Rgb, sel: &[Handle]
     }
 }
 
-fn paint_pointer_overlay(
-    frame: &mut CanvasPaint<'_>,
-    paper_rect: Option<Rect>,
-    surround: Color32,
-    selecting: bool,
-    sheet: Option<cadcraft_render::Sheet>,
-) {
+fn paint_pointer_overlay(frame: &mut CanvasPaint<'_>, paper_rect: Option<Rect>, surround: Color32, sheet: Option<cadcraft_render::Sheet>) {
     let app = &mut *frame.app;
     let ui = &mut *frame.ui;
     let painter = frame.painter;
@@ -475,16 +631,21 @@ fn paint_pointer_overlay(
     let view = frame.view;
     // Acquired tracking points and the polar / tracking paths under the cursor.
     if app.canvas.cursor.is_some() {
-        draw_tracking(painter, &xf, &app.session.tracking.acquired, app.canvas.track.as_ref(), view.height * 4.0);
+        draw_tracking(painter, &xf, &app.session.tracking.acquired, app.canvas.track.as_ref(), view.height * 4.0, app.session.input_ucs().rotation());
     }
     if let (Some(hit), Some(_)) = (app.canvas.snap, app.canvas.cursor) {
         draw_snap_marker(painter, xf.to_screen(hit.point), &hit);
     }
     draw_tiles(app, ui, tiles);
     // UCS icon, ViewCube and viewport label.
-    if app.ui.show_ucs_icon {
-        draw_ucs_icon(painter, rect);
-        crate::viewcube::ucs_icon(app, ui, rect);
+    if app.session.ucsicon_bits() & 1 != 0 {
+        let place = crate::viewcube::IconPlace::of(app, rect, xf.twist, |p| xf.to_screen(p));
+        draw_ucs_icon(painter, &place);
+        // Clickable only at the Command prompt: while a command runs, a pick or a snap at the UCS
+        // origin (where the icon may sit) reaches the drawing.
+        if app.session.running.is_none() && app.session.pending_window.is_none() {
+            crate::viewcube::ucs_icon(app, ui, rect, &place);
+        }
     }
     if app.ui.show_viewcube && sheet.is_none() {
         draw_viewcube(app, ui, rect);
@@ -496,20 +657,25 @@ fn paint_pointer_overlay(
     if app.ui.show_command_line {
         crate::cmdline::show(app, ui, full);
     }
-    // Crosshair cursor.
-    if inside && !on_menu {
-        // Hide the OS cursor under the drawn crosshair, unless assistive tech needs it (#39).
+    // The software draws the pointer across the drawing area, and the system cursor is hidden there, as in games. This is
+    // set after the overlays (ViewCube, UCS icon, command line), so their hover cursors cannot bring it back. Floating
+    // windows and menus (including the canvas's own option and cycling menus) are not drawing area and keep the arrow.
+    let over_drawing = !on_menu && hover_pos.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
+    if over_drawing {
+        // The system crosshair stays visible when assistive tech needs it (#39).
         ui.ctx().set_cursor_icon(if app.ui.system_cursor { egui::CursorIcon::Crosshair } else { egui::CursorIcon::None });
         if let Some(hp) = hover_pos {
             // Use the painted sheet even in MSPACE, where the editing transform follows a
             // model viewport. The whole cursor takes one colour from its centre.
             let ink = paper_rect.map_or(t.crosshair, |paper| crate::theme::crosshair_color(if paper.contains(hp) { t.paper } else { surround }));
-            draw_crosshair(app, painter, rect, hp, selecting, ink);
+            let picking = app.session.picking_objects() && app.session.pending_window.is_none();
+            draw_crosshair(app, painter, rect, hp, picking, ink);
             if app.canvas.cycle_badge && app.canvas.cycle.is_none() {
                 cycle_badge(painter, hp);
             }
         }
     }
+    let mut tooltip = false;
     if inside
         && app.session.settings.dynmode
         && let Some(hp) = hover_pos
@@ -519,7 +685,12 @@ fn paint_pointer_overlay(
         let fields = crate::grip_dyn::draw(app, painter);
         if !fields || app.session.current_prompt().is_some_and(|p| p.distance) {
             dynamic_input(app, painter, hp, fields);
+            tooltip = true;
         }
+    }
+    // Without the tooltip its options menu is not on screen, so a click cannot pick one of last frame's rows.
+    if !tooltip {
+        app.cmd.option_rows.clear();
     }
     // Over the crosshair, so the row under the pointer reads clearly.
     cycle_list(app, painter);
@@ -528,6 +699,7 @@ fn paint_pointer_overlay(
     // spin the CPU with the low-latency present mode (`gpu::surface_config`).
 }
 struct DoubleClickContext<'a> {
+    ctx: &'a egui::Context,
     inside: bool,
     double: bool,
     hover: Option<Pos2>,
@@ -538,8 +710,49 @@ struct DoubleClickContext<'a> {
     active_clip: &'a Option<cadcraft_render::clip::PolyClip>,
 }
 
-fn handle_double_click(app: &mut CadApp, ctx: DoubleClickContext<'_>) -> Option<bool> {
-    let DoubleClickContext { inside, double, hover, xf, xf_paper, scale, active_viewport, active_clip } = ctx;
+fn handle_double_click(app: &mut CadApp, context: DoubleClickContext<'_>) -> Option<bool> {
+    let DoubleClickContext { ctx, inside, double, hover, xf, xf_paper, scale, active_viewport, active_clip } = context;
+    // Double-click a wall (or another parametric object) to change it in the Properties palette,
+    // as AutoCAD Architecture does; its labels and lines are generated, never edited one by one.
+    // Double-click a title block: its dialog.
+    if inside
+        && double
+        && app.session.running.is_none()
+        && let Some(hp) = hover
+        && let Some(h) = titleblock_at(app, xf.to_world(hp), scale)
+    {
+        app.session.set_selection(vec![h]);
+        crate::titleblockdlg::open(app, Some(h));
+        return Some(false);
+    }
+    if inside
+        && double
+        && app.session.running.is_none()
+        && let Some(hp) = hover
+        && let Some(h) = parametric_at(app, xf.to_world(hp), scale)
+    {
+        app.session.set_selection(vec![h]);
+        app.ui.show_palettes = true;
+        app.canvas.hot_grips.clear();
+        return Some(false);
+    }
+    // Double-click a block reference (no command running) to edit that reference in place with
+    // REFEDIT, as AutoCAD's default DBLCLKEDIT does: its objects become ordinary objects with the
+    // rest of the block faded and the drawing still visible. The Block Editor, which hides the
+    // drawing, stays on the context menu and the menu bar. The click is used up, and it comes
+    // before the viewport case so a reference on a paper-space sheet is edited, not MSPACE'd.
+    if inside
+        && double
+        && app.session.running.is_none()
+        && let Some(hp) = hover
+        && let Some(h) = insert_at(app, xf.to_world(hp))
+    {
+        app.session.set_selection(vec![h]);
+        // REFEDIT reports why it refuses a reference (unequal scale, an xref, generated geometry)
+        // through the command line; `run` echoes the error and nothing panics.
+        let _ = app.run("refedit", serde_json::json!({ "handle": h.hex() }));
+        return Some(false);
+    }
     if inside
         && double
         && !app.session.prompting()
@@ -552,12 +765,12 @@ fn handle_double_click(app: &mut CadApp, ctx: DoubleClickContext<'_>) -> Option<
         if !in_active {
             app.canvas.hot_grips.clear();
             app.session.pending_window = None;
-            app.canvas.drag_window = false;
+            app.canvas.press = None;
             if app.run("mspace", serde_json::json!({"at": [pp.x, pp.y]})).is_err() && active_viewport.is_some() {
                 let _ = app.run("pspace", serde_json::json!({}));
             }
             app.session.pending_window = None;
-            app.canvas.drag_window = false;
+            app.canvas.press = None;
             app.canvas.list = None;
             return None;
         }
@@ -572,10 +785,21 @@ fn handle_double_click(app: &mut CadApp, ctx: DoubleClickContext<'_>) -> Option<
         return None;
     }
 
-    let mut hatch_dialog = false;
-    // Double-click a hatch (no command running) to edit it in the Hatch Edit dialog. The click is
-    // used up: it must not also start a grip edit on the hatch's centre grip below.
+    // Double-click a table cell to edit it in place, as in AutoCAD: TABLEDIT on that cell (#3136).
     if inside
+        && double
+        && app.session.running.is_none()
+        && let Some(hp) = hover
+        && edit_table_cell_at(app, xf.to_world(hp))
+    {
+        return None;
+    }
+    // Double-click a hatch (no command running) to edit it in the Hatch Edit dialog. The click is
+    // used up: it must not also start a grip edit on the hatch's centre grip below. In the Block
+    // Editor, double-clicking a lookup action opens its lookup table, as in AutoCAD.
+    let mut hatch_dialog = inside && double && blockedit::double_click(app, ctx, &xf, hover);
+    if !hatch_dialog
+        && inside
         && double
         && app.session.running.is_none()
         && let Some(hp) = hover
@@ -597,9 +821,407 @@ fn update_canvas_cursor(
     hover: Option<Pos2>,
 ) -> (Option<Vec2>, Option<crate::dyninput::Frame>) {
     let raw_world = hover.filter(|_| inside).map(|p| xf.to_world(p));
+    app.session.pointer = raw_world;
     let dyn_frame = crate::cmdline::dyn_frame(app);
-    if let Some(w) = raw_world {
-        let mut eff = effective_point(app, w, xf, ui.ctx());
+    track_cursor(app, raw_world, xf, ui.ctx(), dyn_frame);
+
+    (raw_world, dyn_frame)
+}
+
+fn update_hover(app: &mut CadApp, ui: &egui::Ui, inside: bool, hover_pos: Option<Pos2>, raw_world: Option<Vec2>, scale: f64) {
+    // The cursor picks objects (pick box, rollover highlight): "Select objects" and single-object
+    // prompts, or no command with PICKFIRST on; SELECTIONPREVIEW says in which of those it shows.
+    let selecting = app.session.previews_selection();
+    // What the cursor is over also depends on the layers frozen in the active viewport, and those
+    // can change while the pointer rests (VPLAYER, undo, another viewport made the active one).
+    let refrozen = match app.session.state() {
+        Ok(st) if st.viewport_frozen() != app.canvas.hover_frozen.as_slice() => {
+            app.canvas.hover_frozen = st.viewport_frozen().to_vec();
+            true
+        }
+        _ => false,
+    };
+    if inside && selecting && app.session.pending_window.is_none() {
+        if (hover_pos != app.canvas.hover_at || refrozen)
+            && let (Some(w), Ok(st)) = (raw_world, app.session.state())
+        {
+            let filter = app.session.settings.previewfilter;
+            let ap = app.session.settings.pickbox.max(1.0) * 1.5 / scale;
+            app.canvas.hover = cadcraft_engine::select::pick_in(&st.doc, &st.edit_space(), st.viewport_frozen(), w, ap)
+                .filter(|h| st.doc.entity(*h).is_none_or(|e| !cadcraft_engine::select::preview_filtered(&st.doc, e, filter)));
+            app.canvas.hover_at = hover_pos;
+        }
+    } else {
+        app.canvas.hover = None;
+        app.canvas.hover_at = None;
+    }
+    // The open selection cycling list highlights the object of the row under the pointer.
+    if app.canvas.cycle.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.canvas.cycle = None;
+    }
+    if let Some(c) = &app.canvas.cycle {
+        app.canvas.hover = hover_pos.and_then(|hp| c.row_at(hp));
+        app.canvas.hover_at = None;
+    }
+    shift_space_cycle(app, ui, hover_pos.filter(|_| inside), raw_world);
+    if inside && (hover_pos != app.canvas.cycle_badge_at || refrozen) {
+        app.canvas.cycle_badge = raw_world.is_some_and(|w| app.session.cycling_badge(w));
+        app.canvas.cycle_badge_at = hover_pos;
+    } else if !inside {
+        app.canvas.cycle_badge = false;
+        app.canvas.cycle_badge_at = None;
+    }
+}
+
+struct PressContext {
+    rect: Rect,
+    xf: Xf,
+    inside: bool,
+    middle_down: bool,
+    mods: egui::Modifiers,
+    /// Whether a press on a grip clicks it when the button comes up. Not on the second click of a
+    /// double-click with no command running: that one opened the Hatch Edit dialog or did nothing,
+    /// and must not also start a grip edit.
+    grip_clicks: bool,
+}
+
+/// Clicks count when the button goes down, where it went down, however fast the mouse moves
+/// (#1001, #815): each press among this frame's events places its point, picks its object or sets a
+/// selection window's corner at once. What the pointer does while the button is held only decides
+/// whether the press becomes a drag ([`press`]): a drag closes the window its press opened where
+/// the button comes up; after a click the window waits for the next press. A press on a grip
+/// (idle) clicks the grip when the button comes up near it, however long it was held (#2813).
+/// Presses while ZOOM Realtime runs are left to the clicks in [`show`]. Returns whether a press
+/// handled here was released this frame (its click must not count again).
+fn handle_presses(app: &mut CadApp, ui: &egui::Ui, context: &PressContext) -> bool {
+    let PressContext { rect, xf, inside, middle_down, mods, grip_clicks } = *context;
+    let (steps, now, primary_down) = ui.input(|i| (press::steps(&i.events), i.time, i.pointer.primary_down()));
+    let mut click_used = false;
+    for step in steps {
+        match step {
+            press::Step::Down(pos, m) => {
+                app.canvas.press = None;
+                if !inside || !rect.contains(pos) || middle_down {
+                    continue;
+                }
+                // A press on the Dynamic Input options menu is the menu's (picked on release);
+                // elsewhere it closes the menu and counts as usual.
+                if app.cmd.options.is_some() {
+                    if app.cmd.option_at(pos).is_some() {
+                        continue;
+                    }
+                    app.cmd.options = None;
+                }
+                // Selection cycling: the press picks a row of the open list, or opens the list over
+                // overlapping objects (#1149). Its release must not count again.
+                if cycle_click(app, ui.ctx(), &xf, Some(pos), Some(xf.to_world(pos)), m.shift) {
+                    app.canvas.press = Some(press::Press::new(pos, false));
+                    continue;
+                }
+                if press_takes(app, &xf, ui.ctx(), pos) {
+                    let opened = press_at(app, &xf, ui.ctx(), pos, m);
+                    app.canvas.press = Some(press::Press::new(pos, opened));
+                } else if !app.session.realtime_zoom_active() && !app.session.realtime_pan_active() {
+                    // A grip with no command running: clicked when the button comes up. egui
+                    // calls a press held longer than 0.8 s a drag, and a slow drawing's frames
+                    // can make an ordinary click that long (#2813).
+                    app.canvas.press = Some(press::Press::on_grip(pos, m));
+                }
+            }
+            press::Step::Move(pos) => {
+                if let Some(p) = &mut app.canvas.press {
+                    p.moved(pos, now);
+                }
+            }
+            press::Step::Up(pos) => {
+                let Some(mut p) = app.canvas.press.take() else { continue };
+                click_used = true;
+                if p.is_on_grip() {
+                    if grip_clicks && let Some((at, m)) = p.grip_click(pos) {
+                        if let Some(t) = blockedit::target(app, ui.ctx(), &xf, Some(at)) {
+                            // The Block Editor's parameters and actions, and their grips, before objects.
+                            blockedit::click(app, t, m.shift);
+                        } else if let Some(g) = crate::dyngrips::at(app, &xf, Some(at)) {
+                            crate::dyngrips::click(app, g);
+                        } else if let Some(g) = grip_at(app, &xf, Some(at)) {
+                            click_grip(app, g, m.shift);
+                        }
+                    } else if grip_clicks && let Some((at, m)) = p.grip_drag(pos) {
+                        // Dragged from a grip: it is hot where it went down and the point is where the button came up.
+                        if let Some(g) = grip_at(app, &xf, Some(at)) {
+                            click_grip(app, g, false);
+                            if app.session.prompting() {
+                                press_at(app, &xf, ui.ctx(), pos, m);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // PICKDRAG off: a window takes two clicks, a drag doesn't close it (#1032).
+                if app.session.settings.pickdrag && p.released_as_drag(pos, now) && p.opened_window && app.session.pending_window.is_some() {
+                    let end = xf.to_world(pos);
+                    let done = if app.session.prompting() {
+                        app.session.input_with_shift(Input::Point(end), mods.shift)
+                    } else {
+                        app.session.idle_click(end, mods.shift)
+                    };
+                    if let Err(e) = done {
+                        app.session.echo(e.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if !primary_down {
+        // The button came up where we didn't see it (outside the window, say).
+        app.canvas.press = None;
+    }
+    click_used
+}
+
+/// Whether a quick right-click cancels the running command instead of acting as Enter: it asks for
+/// the insertion point of an INSERT the Blocks palette started. AutoCAD's Enter asks the point again,
+/// and Escape (or this) is how a placement ends, so the palette's own placements get a way out
+/// with the mouse.
+pub(crate) fn right_click_cancels_placing(app: &CadApp) -> bool {
+    app.canvas.palette_insert == Some(app.session.commands_started)
+        && app.session.current_prompt().is_some_and(|p| p.message == "Specify insertion point")
+}
+
+/// Draw the drawing area and handle its input (zoom and pan, picking, the crosshair) for this
+/// frame.
+///
+/// It also owns the cursor-visibility contract: the OS cursor is hidden only while the pointer is
+/// over the drawing area *and* the canvas is the topmost layer under it, so the drawn crosshair
+/// replaces the pointer over the drawing alone. A menu bar, an open menu (including its frame, not
+/// just its items), a tooltip or a floating palette above the canvas keeps the normal OS cursor
+/// visible (#1701), and so do the menus painted on the canvas itself (see [`over_canvas_menu`]).
+/// A part dragged from the Pipework Part Library and dropped here goes where it was dropped.
+fn drop_dragged_part(app: &mut CadApp, ui: &egui::Ui, resp: &egui::Response, xf: &Xf) {
+    if let Some(drag) = resp.dnd_release_payload::<crate::partlibdlg::PartDrag>()
+        && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+    {
+        crate::partlibdlg::drop_part(app, &drag.0, xf.to_world(pos));
+    }
+}
+
+pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    let full = ui.available_rect_before_wrap();
+    // Tiled model viewports (VPORTS): the current tile is the drawing area below; `draw_tiles`
+    // draws the others.
+    let tiles = tile_rects(app, full);
+    let rect = tiles.iter().find(|(_, tile)| tile.active).map_or(full, |(r, _)| *r);
+    let resp = ui.interact(full, ui.scope_id().with("canvas"), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    app.canvas.rect = Some(rect);
+    app.session.viewport_px = (f64::from(rect.width()).max(1.0), f64::from(rect.height()).max(1.0));
+    if app.canvas.zoom_pending {
+        app.canvas.zoom_pending = false;
+        let _ = app.session.zoom_extents();
+    }
+    let Ok(st) = app.session.state() else { return };
+    let view = st.view();
+    let scale = f64::from(rect.height()) / view.height.max(1e-12);
+    let xf = Xf { rect, center: view.center, scale, twist: view.twist };
+    app.canvas.xf = Some(xf);
+
+    // ---------- input ----------
+    let pointer = ui.input(|i| PointerInput {
+        hover_pos: i.pointer.hover_pos(),
+        scroll: i.smooth_scroll_delta,
+        mods: i.modifiers,
+        middle_down: i.pointer.middle_down(),
+        pressed_primary: i.pointer.primary_clicked(),
+        pressed_secondary: i.pointer.secondary_clicked(),
+        dbl_middle: i.pointer.button_double_clicked(egui::PointerButton::Middle),
+        dbl_primary: i.pointer.button_double_clicked(egui::PointerButton::Primary),
+    });
+    let navigation = Navigation { rect, tiles: &tiles, response: &resp, xf, pointer };
+    let Some((inside, on_menu)) = navigate_canvas(app, ui, &navigation) else { return };
+    let PointerInput { hover_pos, mods, middle_down, pressed_primary, pressed_secondary, dbl_primary, .. } = pointer;
+    // Re-read the view after navigation.
+    let view = app.session.state().map(|s| s.view()).unwrap_or(view);
+    let scale = f64::from(rect.height()) / view.height.max(1e-12);
+    let xf = Xf { rect, center: view.center, scale, twist: view.twist };
+    app.canvas.xf = Some(xf);
+    drop_dragged_part(app, ui, &resp, &xf);
+    // The paper (display) transform; equal to `xf` except inside an MSPACE viewport.
+    let (xf_paper, active_vp) = match app.session.state() {
+        Ok(st) => {
+            let pv = st.paper_view();
+            // Paper space is never twisted.
+            let xp = Xf { rect, center: pv.center, scale: f64::from(rect.height()) / pv.height.max(1e-12), twist: 0.0 };
+            (if st.mspace.is_some() { xp } else { xf }, st.active_viewport().map(|(_, v)| v))
+        }
+        Err(_) => (xf, None),
+    };
+    // A clipped active viewport's outline (picks and its heavy border follow it).
+    let active_clip = app.session.state().ok().and_then(|st| st.active_viewport().and_then(|(h, v)| cadcraft_render::viewport_clip(&st.doc, h, &v)));
+    let Some(hatch_dialog) = handle_double_click(
+        app,
+        DoubleClickContext {
+            ctx: ui.ctx(),
+            inside,
+            double: dbl_primary,
+            hover: hover_pos,
+            xf,
+            xf_paper,
+            scale,
+            active_viewport: &active_vp,
+            active_clip: &active_clip,
+        },
+    ) else {
+        return;
+    };
+
+    // Selection cycling's list closes when the prompt, the drawing or the view changes.
+    let key: CycleKey = (
+        app.session.running.as_ref().map(|r| r.id.clone()),
+        app.session.current_prompt().map(|p| p.message),
+        app.session.state().map_or(0, |st| st.uid),
+        app.session.state().map_or(0, |st| st.revision),
+        xf.center,
+        xf.scale,
+    );
+    if app.canvas.cycle_key.as_ref() != Some(&key) {
+        app.canvas.cycle = None;
+        app.canvas.hover_cycle = None;
+        app.canvas.cycle_key = Some(key);
+    }
+    let idle_double = dbl_primary && app.session.running.is_none();
+    let grip_clicks = !hatch_dialog && !idle_double;
+    let click_used = handle_presses(app, ui, &PressContext { rect, xf, inside, middle_down, mods, grip_clicks });
+
+    let (raw_world, dyn_frame) = update_canvas_cursor(app, ui, &xf, inside, hover_pos);
+
+    // A click on the Dynamic Input options menu picks the keyword; elsewhere it closes the menu.
+    // Rows from the previous frame are stale when the menu is hidden, so drop them before this
+    // click lookup (the tooltip's own cleanup runs later in the frame).
+    if !inside || !app.session.settings.dynmode {
+        app.cmd.option_rows.clear();
+    }
+    let mut picked = false;
+    if pressed_primary && app.cmd.options.is_some() {
+        match hover_pos.and_then(|h| app.cmd.option_at(h)) {
+            Some(k) => {
+                crate::cmdline::pick_option(app, k);
+                picked = true;
+            }
+            None => app.cmd.options = None,
+        }
+    }
+    // A double-click with no command running (on a layout viewport, say) leaves no selection
+    // window behind; while a command asks for points, every click still counts (#815).
+    let idle_dbl = dbl_primary && app.session.running.is_none();
+    if idle_dbl {
+        app.session.pending_window = None;
+        app.canvas.press = None;
+    }
+    let pressed_primary = pressed_primary && !picked && !hatch_dialog && !idle_dbl;
+    let cycled =
+        pressed_primary && !click_used && !middle_down && cycle_click(app, ui.ctx(), &xf, hover_pos, raw_world.filter(|_| inside), mods.shift);
+    // Clicks the presses above left alone: on grips, and during ZOOM Realtime.
+    if inside
+        && pressed_primary
+        && !click_used
+        && !middle_down
+        && !cycled
+        && let Some(p) = app.canvas.cursor
+    {
+        if app.session.prompting() {
+            // Ctrl held while picking the point of a grip edit makes copies (the Copy option); Alt leaves the runs joined to the end where they are
+            // (the Alone option).
+            if mods.ctrl && app.session.running.as_ref().is_some_and(|r| r.id == "grip") {
+                let _ = app.session.input(Input::Keyword("Copy".into()));
+            }
+            if mods.alt && app.session.running.as_ref().is_some_and(|r| r.id == "grip") {
+                let _ = app.session.input(Input::Keyword("Alone".into()));
+            }
+            // Clicking places the point; a value typed into the Dynamic Input boxes is used up.
+            if let Some(f) = dyn_frame
+                && crate::dyninput::parse(&app.cmd.buffer, &f).is_some()
+            {
+                app.cmd.buffer.clear();
+            }
+            // Preserve a snap's viewport origin for DIST, and its deferred curve where needed.
+            let result = if mods.shift && app.session.running.as_ref().is_some_and(|r| r.id == "vertexedit") {
+                app.session.input(Input::Keyword("Toggle".into())).and_then(|_| app.session.input(Input::Point(raw_world.unwrap_or(p))))
+            } else {
+                match app.canvas.snap {
+                    Some(hit) => app.session.input_snapped_with_shift(hit, mods.shift),
+                    None => app.session.input_with_shift(Input::Point(p), mods.shift),
+                }
+            };
+            if let Err(e) = result {
+                app.session.echo(e.to_string());
+            }
+        } else if let Some(t) = blockedit::target(app, ui.ctx(), &xf, hover_pos) {
+            // The Block Editor's parameters and actions, and their grips, before objects.
+            blockedit::click(app, t, mods.shift);
+        } else if let Some(g) = crate::dyngrips::at(app, &xf, hover_pos) {
+            crate::dyngrips::click(app, g);
+        } else if let Some(g) = grip_at(app, &xf, hover_pos) {
+            click_grip(app, g, mods.shift);
+        } else if let Err(e) = app.session.idle_click(raw_world.unwrap_or(p), mods.shift) {
+            app.session.echo(e.to_string());
+        }
+    }
+    // A quick right-click is Enter (the classic CAD default): it enters what was typed, ends the
+    // input of a running command, and between commands repeats the last one. Held, it opens the
+    // command menu or the shortcut menu (Repeat, Clipboard, …). Shift/Ctrl+right-click opens the
+    // object snap menu.
+    let idle = !app.session.prompting();
+    if inside && pressed_secondary {
+        app.canvas.snap_menu = mods.shift || mods.ctrl;
+    }
+    // Right-click on a grip with options (polyline vertex, line end…) opens the grip menu.
+    if inside && pressed_secondary && idle && !app.canvas.snap_menu {
+        app.canvas.grip_menu = grip_at(app, &xf, hover_pos).filter(|g| !grip_options(app, *g).is_empty());
+    }
+    let enter = crate::context_menu::in_command(app, ui, inside, pressed_secondary);
+    if enter {
+        if right_click_cancels_placing(app) {
+            crate::cmdline::escape(app);
+        } else {
+            // As the Enter key does: what was typed (`rec`, `@10,0`), or Enter when nothing was.
+            crate::cmdline::submit(app);
+        }
+    }
+    crate::dyngrips::menu(app, ui.ctx(), &xf);
+    if idle && !app.canvas.snap_menu && app.canvas.grip_menu.is_some() {
+        grip_menu(app, &resp);
+    } else if (idle && !enter) || app.canvas.snap_menu {
+        crate::context_menu::show(app, &resp);
+    }
+
+    update_hover(app, ui, inside, hover_pos, raw_world, scale);
+
+    paint_canvas(CanvasPaint {
+        app,
+        ui,
+        painter: &painter,
+        tokens: t,
+        full,
+        tiles: &tiles,
+        rect,
+        xf,
+        xf_paper,
+        view,
+        active_vp,
+        active_clip,
+        inside,
+        on_menu,
+        hover_pos,
+        raw_world,
+    });
+}
+
+/// Put the cursor at `raw` (world, `None` off the canvas): snaps, ortho and polar, a locked
+/// Dynamic Input value and typed grip dimensions applied (`app.canvas.cursor`, `.snap`, `.track`).
+fn track_cursor(app: &mut CadApp, raw: Option<Vec2>, xf: &Xf, ctx: &egui::Context, dyn_frame: Option<crate::dyninput::Frame>) {
+    if let Some(w) = raw {
+        let mut eff = effective_point(app, w, xf, ctx);
         // A locked Dynamic Input value (`40,` or `40<` typed) holds the cursor and overrides snaps.
         if let Some(f) = dyn_frame
             && let Some(e) = crate::dyninput::parse(&app.cmd.buffer, &f)
@@ -635,307 +1257,56 @@ fn update_canvas_cursor(
         app.canvas.snap = None;
         app.session.cursor_deferred = None;
     }
-
-    (raw_world, dyn_frame)
 }
 
-fn update_hover(app: &mut CadApp, ui: &egui::Ui, inside: bool, hover_pos: Option<Pos2>, raw_world: Option<Vec2>, scale: f64) {
-    // The cursor picks objects (pick box, rollover highlight): "Select objects" and single-object
-    // prompts, or no command with PICKFIRST on; SELECTIONPREVIEW says in which of those it shows.
-    let selecting = app.session.previews_selection();
-    if inside && selecting && app.session.pending_window.is_none() {
-        if hover_pos != app.canvas.hover_at
-            && let (Some(w), Ok(st)) = (raw_world, app.session.state())
+/// Whether the press at `pos` is acted on when the button goes down ([`press_at`]): at any prompt
+/// and on the drawing with no command running. Grips and the Block Editor's parameters and actions
+/// (with no command running), ZOOM Realtime and PAN keep their clicks.
+fn press_takes(app: &mut CadApp, xf: &Xf, ctx: &egui::Context, pos: Pos2) -> bool {
+    if app.session.realtime_zoom_active() || app.session.realtime_pan_active() {
+        return false;
+    }
+    if app.session.prompting() {
+        return true;
+    }
+    crate::dyngrips::at(app, xf, Some(pos)).is_none() && grip_at(app, xf, Some(pos)).is_none() && blockedit::target(app, ctx, xf, Some(pos)).is_none()
+}
+
+/// Act on a press at `pos`: at a prompt the point goes in (snapped as the cursor would be there);
+/// with no command running it picks the object there or sets a selection window's corner.
+/// Returns whether the press opened a selection window.
+fn press_at(app: &mut CadApp, xf: &Xf, ctx: &egui::Context, pos: Pos2, mods: egui::Modifiers) -> bool {
+    let had_window = app.session.pending_window.is_some();
+    let raw = xf.to_world(pos);
+    let dyn_frame = crate::cmdline::dyn_frame(app);
+    track_cursor(app, Some(raw), xf, ctx, dyn_frame);
+    let Some(p) = app.canvas.cursor else { return false };
+    if app.session.prompting() {
+        // Ctrl held while picking the point of a grip edit makes copies (the Copy option); Alt, the Alone option.
+        if mods.ctrl && app.session.running.as_ref().is_some_and(|r| r.id == "grip") {
+            let _ = app.session.input(Input::Keyword("Copy".into()));
+        }
+        if mods.alt && app.session.running.as_ref().is_some_and(|r| r.id == "grip") {
+            let _ = app.session.input(Input::Keyword("Alone".into()));
+        }
+        // Clicking places the point; a value typed into the Dynamic Input boxes is used up.
+        if let Some(f) = dyn_frame
+            && crate::dyninput::parse(&app.cmd.buffer, &f).is_some()
         {
-            let filter = app.session.settings.previewfilter;
-            app.canvas.hover = cadcraft_engine::select::pick(&st.doc, &st.edit_space(), w, app.session.settings.pickbox.max(1.0) * 1.5 / scale)
-                .filter(|h| st.doc.entity(*h).is_none_or(|e| !cadcraft_engine::select::preview_filtered(&st.doc, e, filter)));
-            app.canvas.hover_at = hover_pos;
+            app.cmd.buffer.clear();
         }
-    } else {
-        app.canvas.hover = None;
-        app.canvas.hover_at = None;
-    }
-    // The open selection cycling list highlights the object of the row under the pointer.
-    if app.canvas.cycle.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.canvas.cycle = None;
-    }
-    if let Some(c) = &app.canvas.cycle {
-        app.canvas.hover = hover_pos.and_then(|hp| c.row_at(hp));
-        app.canvas.hover_at = None;
-    }
-    shift_space_cycle(app, ui, hover_pos.filter(|_| inside), raw_world);
-    if inside && hover_pos != app.canvas.cycle_badge_at {
-        app.canvas.cycle_badge = raw_world.is_some_and(|w| app.session.cycling_badge(w));
-        app.canvas.cycle_badge_at = hover_pos;
-    } else if !inside {
-        app.canvas.cycle_badge = false;
-        app.canvas.cycle_badge_at = None;
-    }
-}
-
-struct PromptClickContext<'a> {
-    rect: Rect,
-    xf: Xf,
-    inside: bool,
-    middle_down: bool,
-    primary_clicked: bool,
-    response: &'a egui::Response,
-}
-
-fn collect_prompt_clicks(app: &mut CadApp, ui: &egui::Ui, context: PromptClickContext<'_>) -> bool {
-    // egui drops a click whose button comes up a few pixels from where it went down (a drag to it),
-    // and eframe hands a slow frame's clicks over together, which egui reports as one.
-    let point_prompt = app.session.current_prompt().is_some_and(|p| cadcraft_engine::pointmod::accepts(&p))
-        && app.session.pending_window.is_none()
-        && !app.session.realtime_zoom_active();
-    let pressed_primary = context.primary_clicked || (point_prompt && context.response.drag_stopped_by(egui::PointerButton::Primary));
-    if point_prompt && context.inside && pressed_primary && !context.middle_down && app.cmd.options.is_none() && app.cmd.buffer.is_empty() {
-        let releases: Vec<egui::Pos2> = ui.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
-                    _ => None,
-                })
-                .collect()
-        });
-        // The last one is placed below, at the cursor, like any click.
-        if let Some((_, earlier)) = releases.split_last() {
-            for pos in earlier.iter().filter(|p| context.rect.contains(**p)) {
-                let w = effective_point(app, context.xf.to_world(*pos), &context.xf, ui.ctx());
-                let result = match app.canvas.snap {
-                    Some(hit) => app.session.input_snapped(hit),
-                    None => app.session.input(Input::Point(w)),
-                };
-                if let Err(e) = result {
-                    app.session.echo(e.to_string());
-                }
-            }
-        }
-    }
-
-    pressed_primary
-}
-
-/// Draw the drawing area and handle its input (zoom and pan, picking, the crosshair) for this
-/// frame.
-///
-/// It also owns the cursor-visibility contract: the OS cursor is hidden only while the pointer is
-/// over the drawing area *and* the canvas is the topmost layer under it, so the drawn crosshair
-/// replaces the pointer over the drawing alone. A menu bar, an open menu (including its frame, not
-/// just its items), a tooltip or a floating palette above the canvas keeps the normal OS cursor
-/// visible (#1701), and so do the menus painted on the canvas itself (see [`over_canvas_menu`]).
-pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
-    let t = Tokens::get();
-    let full = ui.available_rect_before_wrap();
-    // Tiled model viewports (VPORTS): the current tile is the drawing area below; `draw_tiles`
-    // draws the others.
-    let tiles = tile_rects(app, full);
-    let rect = tiles.iter().find(|(_, tile)| tile.active).map_or(full, |(r, _)| *r);
-    let resp = ui.interact(full, ui.scope_id().with("canvas"), Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
-    app.canvas.rect = Some(rect);
-    app.session.viewport_px = (f64::from(rect.width()).max(1.0), f64::from(rect.height()).max(1.0));
-    if app.canvas.zoom_pending {
-        app.canvas.zoom_pending = false;
-        let _ = app.session.zoom_extents();
-    }
-    let Ok(st) = app.session.state() else { return };
-    let view = st.view();
-    let scale = f64::from(rect.height()) / view.height.max(1e-12);
-    let xf = Xf { rect, center: view.center, scale };
-    app.canvas.xf = Some(xf);
-
-    // ---------- input ----------
-    let pointer = ui.input(|i| PointerInput {
-        hover_pos: i.pointer.hover_pos(),
-        scroll: i.smooth_scroll_delta,
-        mods: i.modifiers,
-        middle_down: i.pointer.middle_down(),
-        pressed_primary: i.pointer.primary_clicked(),
-        pressed_secondary: i.pointer.secondary_clicked(),
-        dbl_middle: i.pointer.button_double_clicked(egui::PointerButton::Middle),
-        dbl_primary: i.pointer.button_double_clicked(egui::PointerButton::Primary),
-    });
-    let navigation = Navigation { rect, tiles: &tiles, response: &resp, xf, pointer };
-    let Some((inside, on_menu)) = navigate_canvas(app, ui, &navigation) else { return };
-    let PointerInput { hover_pos, mods, middle_down, pressed_primary, pressed_secondary, dbl_primary, .. } = pointer;
-    // Re-read the view after navigation.
-    let view = app.session.state().map(|s| s.view()).unwrap_or(view);
-    let scale = f64::from(rect.height()) / view.height.max(1e-12);
-    let xf = Xf { rect, center: view.center, scale };
-    app.canvas.xf = Some(xf);
-    // The paper (display) transform; equal to `xf` except inside an MSPACE viewport.
-    let (xf_paper, active_vp) = match app.session.state() {
-        Ok(st) => {
-            let pv = st.paper_view();
-            let xp = Xf { rect, center: pv.center, scale: f64::from(rect.height()) / pv.height.max(1e-12) };
-            (if st.mspace.is_some() { xp } else { xf }, st.active_viewport().map(|(_, v)| v))
-        }
-        Err(_) => (xf, None),
-    };
-    // A clipped active viewport's outline (picks and its heavy border follow it).
-    let active_clip = app.session.state().ok().and_then(|st| st.active_viewport().and_then(|(h, v)| cadcraft_render::viewport_clip(&st.doc, h, &v)));
-    let Some(hatch_dialog) = handle_double_click(
-        app,
-        DoubleClickContext {
-            inside,
-            double: dbl_primary,
-            hover: hover_pos,
-            xf,
-            xf_paper,
-            scale,
-            active_viewport: &active_vp,
-            active_clip: &active_clip,
-        },
-    ) else {
-        return;
-    };
-
-    let pressed_primary =
-        collect_prompt_clicks(app, ui, PromptClickContext { rect, xf, inside, middle_down, primary_clicked: pressed_primary, response: &resp });
-
-    let (raw_world, dyn_frame) = update_canvas_cursor(app, ui, &xf, inside, hover_pos);
-
-    // A click on the Dynamic Input options menu picks the keyword; elsewhere it closes the menu.
-    let mut picked = false;
-    if pressed_primary && app.cmd.options.is_some() {
-        match hover_pos.and_then(|h| app.cmd.option_at(h)) {
-            Some(k) => {
-                crate::cmdline::pick_option(app, k);
-                picked = true;
-            }
-            None => app.cmd.options = None,
-        }
-    }
-    // A double-click with no command running (on a layout viewport, say) leaves no selection
-    // window behind; while a command asks for points, every click still counts (#815).
-    let idle_dbl = dbl_primary && app.session.running.is_none();
-    if idle_dbl {
-        app.session.pending_window = None;
-        app.canvas.drag_window = false;
-    }
-    let pressed_primary = pressed_primary && !picked && !hatch_dialog && !idle_dbl;
-    let key: CycleKey = (
-        app.session.running.as_ref().map(|r| r.id.clone()),
-        app.session.current_prompt().map(|p| p.message),
-        app.session.state().map_or(0, |st| st.uid),
-        app.session.state().map_or(0, |st| st.revision),
-        xf.center,
-        xf.scale,
-    );
-    if app.canvas.cycle_key.as_ref() != Some(&key) {
-        app.canvas.cycle = None;
-        app.canvas.hover_cycle = None;
-        app.canvas.cycle_key = Some(key);
-    }
-    let cycled = pressed_primary && !middle_down && cycle_click(app, &xf, hover_pos, raw_world.filter(|_| inside), mods.shift);
-    // Clicks.
-    if inside
-        && pressed_primary
-        && !middle_down
-        && !cycled
-        && let Some(p) = app.canvas.cursor
-    {
-        if app.session.prompting() {
-            // Ctrl held while picking the point of a grip edit makes copies (the Copy option).
-            if mods.ctrl && app.session.running.as_ref().is_some_and(|r| r.id == "grip") {
-                let _ = app.session.input(Input::Keyword("Copy".into()));
-            }
-            // Clicking places the point; a value typed into the Dynamic Input boxes is used up.
-            if let Some(f) = dyn_frame
-                && crate::dyninput::parse(&app.cmd.buffer, &f).is_some()
-            {
-                app.cmd.buffer.clear();
-            }
-            // Preserve a snap's viewport origin for DIST, and its deferred curve where needed.
-            let result = match app.canvas.snap {
-                Some(hit) => app.session.input_snapped(hit),
-                None => app.session.input(Input::Point(p)),
-            };
-            if let Err(e) = result {
-                app.session.echo(e.to_string());
-            }
-        } else if let Some(g) = crate::dyngrips::at(app, &xf, hover_pos) {
-            crate::dyngrips::click(app, g);
-        } else if let Some(g) = grip_at(app, &xf, hover_pos) {
-            click_grip(app, g, mods.shift);
-        } else if let Err(e) = app.session.idle_click(raw_world.unwrap_or(p), mods.shift) {
+        // Preserve a snap's viewport origin for DIST, and its deferred curve where needed.
+        let result = match app.canvas.snap {
+            Some(hit) => app.session.input_snapped(hit),
+            None => app.session.input(Input::Point(p)),
+        };
+        if let Err(e) = result {
             app.session.echo(e.to_string());
         }
+    } else if let Err(e) = app.session.idle_click(raw, mods.shift) {
+        app.session.echo(e.to_string());
     }
-    // Press-and-drag selection window (PICKDRAG = 2; click-click still works): a drag
-    // that starts while objects are being selected opens a window where the button went down,
-    // and letting go closes it. Drags on grips and drags while drawing are left alone.
-    if !app.session.settings.pickdrag {
-        app.canvas.drag_window = false;
-    }
-    if app.session.settings.pickdrag
-        && resp.drag_started_by(egui::PointerButton::Primary)
-        && !middle_down
-        && app.canvas.cycle.is_none()
-        && app.session.pending_window.is_none()
-        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && rect.contains(origin)
-        && grip_at(app, &xf, Some(origin)).is_none()
-        && crate::dyngrips::at(app, &xf, Some(origin)).is_none()
-    {
-        app.canvas.drag_window = app.session.begin_window(xf.to_world(origin));
-    }
-    if app.canvas.drag_window && resp.drag_stopped_by(egui::PointerButton::Primary) {
-        app.canvas.drag_window = false;
-        if app.session.pending_window.is_some()
-            && let Some(end) = ui.input(|i| i.pointer.interact_pos())
-        {
-            let end = xf.to_world(end);
-            let done = if app.session.prompting() { app.session.input(Input::Point(end)) } else { app.session.idle_click(end, mods.shift) };
-            if let Err(e) = done {
-                app.session.echo(e.to_string());
-            }
-        }
-    }
-    // Right-click acts as Enter while a command runs (the classic CAD default; held, it opens the
-    // command menu); otherwise it opens the shortcut menu (Repeat, Clipboard, …).
-    // Shift/Ctrl+right-click opens the object snap menu.
-    let idle = !app.session.prompting();
-    if inside && pressed_secondary {
-        app.canvas.snap_menu = mods.shift || mods.ctrl;
-    }
-    if crate::context_menu::in_command(app, ui, inside, pressed_secondary) {
-        let _ = app.session.input(Input::Enter);
-    }
-    // Right-click on a grip with options (polyline vertex, line end…) opens the grip menu.
-    if inside && pressed_secondary && idle && !app.canvas.snap_menu {
-        app.canvas.grip_menu = grip_at(app, &xf, hover_pos).filter(|g| !grip_options(app, *g).is_empty());
-    }
-    crate::dyngrips::menu(app, ui.ctx(), &xf);
-    if idle && !app.canvas.snap_menu && app.canvas.grip_menu.is_some() {
-        grip_menu(app, &resp);
-    } else if idle || app.canvas.snap_menu {
-        crate::context_menu::show(app, &resp);
-    }
-
-    update_hover(app, ui, inside, hover_pos, raw_world, scale);
-
-    paint_canvas(CanvasPaint {
-        app,
-        ui,
-        painter: &painter,
-        tokens: t,
-        full,
-        tiles: &tiles,
-        rect,
-        xf,
-        xf_paper,
-        view,
-        active_vp,
-        active_clip,
-        inside,
-        on_menu,
-        hover_pos,
-        raw_world,
-    });
+    !had_window && app.session.pending_window.is_some()
 }
 
 fn paint_canvas(frame: CanvasPaint<'_>) {
@@ -958,7 +1329,6 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         raw_world,
     } = frame;
     let scale = xf.scale;
-    let selecting = app.session.previews_selection();
     painter.rect_filled(rect, 0.0, t.canvas);
     let t0 = crate::now_ms();
     let mut views = vec![(xf_paper.world_bounds(), 1.0 / xf_paper.scale)];
@@ -967,6 +1337,7 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         (xf.world_bounds(), 1.0 / xf.scale)
     }));
     ensure_list(app, &xf_paper, &views, ui.ctx());
+    note_truncated(app);
     let sheet = app.canvas.list.as_ref().and_then(|l| l.sheet);
     let surround = Color32::from_rgb(0x50, 0x57, 0x63);
     let (bg, paper_rect) = match sheet {
@@ -982,8 +1353,7 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
                 xf_paper.to_screen(Vec2::new(sh.printable.min.x, sh.printable.max.y)),
                 xf_paper.to_screen(Vec2::new(sh.printable.max.x, sh.printable.min.y)),
             );
-            let pts = [pa.left_top(), pa.right_top(), pa.right_bottom(), pa.left_bottom(), pa.left_top()];
-            painter.extend(Shape::dashed_line(&pts, Stroke::new(1.0, Color32::from_gray(150)), 4.0, 4.0));
+            painter.extend(dashed_rect(painter.clip_rect(), pa, Stroke::new(1.0, Color32::from_gray(150)), 4.0, 4.0));
             (Rgb(t.paper.r(), t.paper.g(), t.paper.b()), Some(paper))
         }
         None => {
@@ -1020,6 +1390,7 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         preview_look,
         selection_look,
     );
+    paint_presence(app, painter, &xf_paper, rect);
     app.canvas.draw_ms = crate::now_ms() - t0;
     compare::paint(app, ui.ctx(), painter, &xf_paper, rect);
     blockedit::paint(app, ui.ctx(), painter, &xf_paper, rect);
@@ -1036,6 +1407,17 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         let p = painter.with_clip_rect(clip);
         crate::parametric::draw_overlay(app, ui, &p, &xf);
     }
+    // Command-specific node handles stay visible while normal selection grips are hidden.
+    if let Some(running) = &app.session.running {
+        for (point, selected) in running.machine.vertex_markers(&app.session) {
+            let screen = xf.to_screen(point);
+            if rect.contains(screen) {
+                let handle = Rect::from_center_size(screen, vec2(8.0, 8.0));
+                painter.rect_filled(handle, 0.0, if selected { t.grip_hot } else { t.grip });
+                painter.rect_stroke(handle, 0.0, Stroke::new(1.0, t.text), egui::StrokeKind::Middle);
+            }
+        }
+    }
     // Grips on selected objects (when idle or editing grips).
     let grip_edit = app.session.running.as_ref().is_some_and(|r| r.id == "grip");
     if (!grip_edit && (app.canvas.grip_editing || app.session.prompting())) || sel.is_empty() {
@@ -1051,8 +1433,10 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
     {
         let gs = app.session.settings.gripsize as f32;
         for h in sel.iter().take(200) {
-            if let Some(e) = st.doc.entity(*h) {
-                let grips = e.kind.grips();
+            if let Some(e) = st.doc.entity(*h)
+                && st.shows(e)
+            {
+                let grips = st.doc.entity_grips(e);
                 let count = grips.len();
                 for (gi, g) in grips.into_iter().enumerate() {
                     let sp = xf.to_screen(g);
@@ -1078,6 +1462,11 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         }
         crate::dyngrips::draw(app, painter, &xf, rect, hover_pos);
     }
+    // Do not retain AREA validation across separate commands. The exact
+    // coordinates in the cache key also cover Undo and changed selections.
+    if app.session.active_command_id() != Some("area") {
+        app.canvas.area_preview_cache.clear();
+    }
     // Rubber band preview of the active command.
     // `xf` is the space being edited: paper space, or model space inside the active viewport.
     let drag = match (app.canvas.cursor, app.canvas.gpu.is_some()) {
@@ -1097,25 +1486,29 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         if !ents.is_empty()
             && let Ok(st) = app.session.state()
         {
+            // Paint translucent AREA fill below the unchanged rubber-band outline.
+            if let Some(mesh) = area_preview_fill(app.session.active_command_id(), &ents, &xf, &mut app.canvas.area_preview_cache) {
+                painter.add(Shape::mesh(mesh));
+            }
             let list = rebuilt_preview(&st.doc, ents.iter(), scale);
             draw_list(painter, &xf, &list, bg, false);
         }
     }
     // Pending selection window.
     if let (Some(pw), Some(c)) = (app.session.pending_window, raw_world) {
-        let a = xf.to_screen(pw.corner);
-        let b = xf.to_screen(c);
-        let r = Rect::from_two_pos(a, b);
-        let crossing = c.x < pw.corner.x;
+        // The world box it selects (turned in a twisted view).
+        let corners = [pw.corner, Vec2::new(c.x, pw.corner.y), c, Vec2::new(pw.corner.x, c.y)].map(|q| xf.to_screen(q));
+        let crossing = app.session.window_is_crossing(pw.corner, c);
         if let Some(fill) = selection_area_fill(&app.session.settings, crossing) {
-            painter.rect_filled(r, 0.0, fill);
+            painter.add(Shape::convex_polygon(corners.to_vec(), fill, Stroke::NONE));
         }
         let st = Stroke::new(1.0, if crossing { t.crossing_stroke } else { t.window_stroke });
         if crossing {
-            let pts = vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-            painter.extend(Shape::dashed_line(&pts, st, 5.0, 3.0));
+            painter.extend(dashed_polygon(painter.clip_rect(), &corners, st, 5.0, 3.0));
         } else {
-            painter.rect_stroke(r, 0.0, st, egui::StrokeKind::Middle);
+            let mut pts = corners.to_vec();
+            pts.push(corners[0]);
+            painter.add(Shape::line(pts, st));
         }
     }
     paint_pointer_overlay(
@@ -1139,7 +1532,6 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         },
         paper_rect,
         surround,
-        selecting,
         sheet,
     );
 }
@@ -1154,4 +1546,8 @@ mod blockedit;
 mod compare;
 
 /// Background rebuilds of the display list for a new view.
+mod images;
 mod rebuild;
+
+/// PDF underlays' pages under the drawing.
+mod underlay;

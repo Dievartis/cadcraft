@@ -1,5 +1,5 @@
 use super::viewport::{split_viewport, stencil_clip};
-use super::{Bounds2, CadApp, DisplayList, Handle, ListKey, Rgb, Tokens, Xf, rebuild, same_content};
+use super::{Bounds2, CadApp, DisplayList, Handle, ListKey, Rgb, Tokens, Vec2, Xf, rebuild, same_content};
 
 /// Primitives of `list` sorted by entity handle, built on the first highlight after each list
 /// rebuild. Highlighting the hovered entity used to scan every primitive on every frame: ~2.5 ms
@@ -63,8 +63,23 @@ pub(super) fn rebuilt_preview<'a>(doc: &cadcraft_doc::Drawing, ents: impl IntoIt
 /// A rebuild only the view asks for (a new zoom band, a pan out of the built area) runs in the
 /// background while the current list is drawn (see [`rebuild`]); a changed drawing, or no list
 /// yet, is built at once.
+/// The font set text is drawn with: TrueType fonts (font folders, rescans) and SHX fonts
+/// (drawing folders, font folders, the search path) can each change what text looks like. Every
+/// cache of drawn geometry keys on it.
+pub(super) fn font_generation() -> u64 {
+    cadcraft_fonts::ttf::generation().wrapping_add(cadcraft_fonts::shx::generation() << 32)
+}
+
 pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], ctx: &egui::Context) {
     let px = 1.0 / xf.scale;
+    let fonts = font_generation();
+    if app.canvas.font_generation != fonts {
+        app.canvas.font_generation = fonts;
+        app.canvas.list = None;
+        app.canvas.job = None;
+        // The model space seen through a layout's active viewport is drawn apart: rebuilt too.
+        app.canvas.vp.key = None;
+    }
     let Ok(st) = app.session.state() else { return };
     // Rebuild when the drawing changes, the zoom moves by more than 2x (tessellation band) or a
     // view leaves the area the list was built for.
@@ -128,12 +143,15 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
         // level of detail must hold at the finest one.
         min_dash: 2f64.powi(lod_band) * 2.0,
         text: true,
+        linetypes: true,
         fill: true,
+        patterns: true,
         lineweights: lwdisplay,
         view_height: st.paper_view().height,
         plot_style_table: None,
         view: build_window(views),
         transparency: app.session.settings.transparency_display,
+        on_screen: true,
         skip_viewport: split,
         cancel: None,
     };
@@ -160,6 +178,58 @@ pub(super) fn ensure_list(app: &mut CadApp, xf: &Xf, views: &[(Bounds2, f64)], c
     app.canvas.window = opts.view;
     app.canvas.list_gen = app.canvas.list_gen.wrapping_add(1);
     app.canvas.build_ms = crate::now_ms() - t0;
+}
+
+/// Say in the command history, once per drawing, that the display list leaves block contents
+/// out: the drawing's block references expand to more than a list draws
+/// ([`cadcraft_render::MAX_BLOCK_EXPANSION`]), and the objects past it are not shown (#2773).
+/// Without a word, those blocks just look missing. Called every frame after [`ensure_list`],
+/// whichever way the list was built; it costs a flag and an id comparison.
+pub(super) fn note_truncated(app: &mut CadApp) {
+    let Ok(uid) = app.session.state().map(|st| st.uid) else { return };
+    // The active MSPACE viewport's contents are built into their own list (`VpContent`), after
+    // this check in a frame; the next frame's check sees them.
+    let truncated = app.canvas.list.as_ref().is_some_and(|l| l.truncated) || app.canvas.vp.truncated();
+    if truncated && app.canvas.truncation_noted != Some(uid) {
+        app.canvas.truncation_noted = Some(uid);
+        app.session.echo(format!(
+            "Some block contents are not drawn: this drawing's block references expand to more than {} objects.",
+            cadcraft_render::MAX_BLOCK_EXPANSION
+        ));
+    }
+}
+
+/// The display list of what a running command shows in place of the drawing
+/// ([`cadcraft_engine::Session::display_only`]: DVIEW's preview set), rebuilt when the drawing,
+/// the set or the 2x zoom band changes.
+#[derive(Default)]
+pub(super) struct OnlyList {
+    key: Option<u64>,
+    pub(super) list: DisplayList,
+}
+
+impl OnlyList {
+    /// `outline`: a clipped viewport's outline (model units) the preview is clipped to.
+    pub(super) fn update(&mut self, st: &cadcraft_engine::DocState, only: &cadcraft_engine::DisplayOnly, scale: f64, outline: Option<&[Vec2]>) {
+        let band = (1.0 / scale.max(1e-300)).log2().floor() as i32;
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (st.uid, st.revision, std::sync::Arc::as_ptr(&st.doc) as usize, band, &only.handles, format!("{:?}", only.extra), font_generation())
+                .hash(&mut h);
+            outline.into_iter().flatten().for_each(|q| (q.x.to_bits(), q.y.to_bits()).hash(&mut h));
+            h.finish()
+        };
+        if self.key != Some(key) {
+            let ents = only.handles.iter().filter_map(|h| st.doc.entity(*h)).map(|e| e.as_ref()).chain(only.extra.iter());
+            let list = rebuilt_preview(&st.doc, ents, 2f64.powi(-band));
+            self.list = match outline.and_then(cadcraft_render::clip::PolyClip::new) {
+                Some(c) => cadcraft_render::clip_list(&list, &c),
+                None => list,
+            };
+            self.key = Some(key);
+        }
+    }
 }
 
 /// The area a display list is built for: each view with half its larger side of margin all

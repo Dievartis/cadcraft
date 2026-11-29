@@ -133,6 +133,20 @@ pub fn table_geometry(d: &Drawing, t: &Table) -> TableGeom {
     if parts.len() <= 1 {
         return layout(d, t);
     }
+    // Every part is laid out and kept, so the cells of all of them count together (a header repeated
+    // on each part adds to each); past the limit only the table's outline is drawn.
+    let cols = t.col_widths.len().min(10_000);
+    let total: usize = parts.iter().map(|p| p.rows.len().min(10_000).saturating_mul(cols)).fold(0, usize::saturating_add);
+    if total > MAX_LAYOUT_CELLS {
+        // One outline per part, at the part's origin and as tall as its displayed rows.
+        let w = edges(&t.col_widths, cols).last().copied().unwrap_or(0.0);
+        let mut g = TableGeom::default();
+        for p in parts {
+            let h: f64 = p.rows.iter().take(10_000).map(|r| t.row_heights.get(*r).copied().filter(|v| v.is_finite()).unwrap_or(0.0)).sum();
+            outline_box(&mut g, p.origin, w, h);
+        }
+        return g;
+    }
     let mut g = TableGeom::default();
     for p in parts {
         let mut pg = layout(d, &part_table(t, &p.rows, p.origin));
@@ -146,6 +160,62 @@ pub fn table_geometry(d: &Drawing, t: &Table) -> TableGeom {
     g
 }
 
+/// A cell's text as placed, with the width it wraps at, for editing the cell in place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditableCellText {
+    pub text: TableText,
+    /// The cell's text area width, inside the horizontal margins.
+    pub width: f64,
+}
+
+/// The text box of cell (`row`, `col`), also when the cell is empty: a double-click there opens
+/// the in-place editor on it (#3136). `None` outside the table's grid.
+pub fn table_cell_text(d: &Drawing, t: &Table, row: usize, col: usize) -> Option<EditableCellText> {
+    let st = table_style_of(d, t);
+    if row >= t.row_heights.len().min(10_000) || col >= t.col_widths.len().min(10_000) {
+        return None;
+    }
+    // A broken table draws the row in the first part that has it (a repeated label row in each);
+    // the box is in that part.
+    let part = t.parts().into_iter().find(|p| p.rows.contains(&row))?;
+    let size = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let h = |r: usize| size(t.row_heights.get(r).copied().unwrap_or(0.0));
+    let w = |c: usize| size(t.col_widths.get(c).copied().unwrap_or(0.0));
+    let top: f64 = part.rows.iter().take_while(|r| **r != row).map(|r| h(*r)).sum();
+    let left: f64 = (0..col).map(w).sum();
+    let (cw, rh) = (w(col), h(row));
+    let k = style_scale(&st, t);
+    let mut cs = st.cell_style(t.cell_style_name(row, col));
+    cs.text_height *= k;
+    cs.margin_h *= k;
+    cs.margin_v *= k;
+    let attach = cs.align.clamp(1, 9);
+    let x = match (attach - 1) % 3 {
+        0 => left + cs.margin_h,
+        1 => left + cw / 2.0,
+        _ => left + cw - cs.margin_h,
+    };
+    let y = match (attach - 1) / 3 {
+        0 => top + cs.margin_v,
+        1 => top + rh / 2.0,
+        _ => top + rh - cs.margin_v,
+    };
+    let cell = t.cells.get(row).and_then(|r| r.get(col));
+    Some(EditableCellText {
+        text: TableText {
+            row,
+            col,
+            at: part.origin + Vec2::new(x, -y),
+            attach,
+            height: cell.and_then(|c| c.text_height).filter(|h| h.is_finite() && *h > 0.0).map_or(cs.text_height, |h| h * k),
+            color: cs.text_color,
+            style: cs.text_style.clone(),
+            text: cell.map(|c| c.text.clone()).unwrap_or_default(),
+        },
+        width: (cw - 2.0 * cs.margin_h).max(0.0),
+    })
+}
+
 /// One part of a broken table as a table of its own: its rows (with their cell styles) at
 /// `origin`; merges are cut at the part's edge.
 fn part_table(t: &Table, rows: &[usize], origin: Vec2) -> Table {
@@ -156,16 +226,20 @@ fn part_table(t: &Table, rows: &[usize], origin: Vec2) -> Table {
     // Otherwise `layout` renders an outline, so materialising millions of empty cells here would be
     // wasted work an attacker can trigger with a compact dimension array (CWE-789).
     if rows.len().min(10_000).saturating_mul(cols) <= MAX_LAYOUT_CELLS {
+        // `run[i]`: how many rows from part row `i` follow one another in the table, found once so a
+        // merge is cut by a lookup, not by walking the rows it spans.
+        let mut run = vec![1u32; rows.len()];
+        for i in (0..rows.len().saturating_sub(1)).rev() {
+            if rows.get(i + 1).zip(rows.get(i)).is_some_and(|(next, this)| *next == this + 1) {
+                run[i] = run.get(i + 1).copied().unwrap_or(0).saturating_add(1);
+            }
+        }
         for (i, row) in cells.iter_mut().enumerate() {
             row.resize_with(cols, Default::default);
             for cell in row.iter_mut() {
                 if let Some((rs, cs)) = cell.merged {
                     // Rows of the merge that follow in this part.
-                    let start = rows.get(i).copied().unwrap_or(0);
-                    let mut n = 1u32;
-                    while n < rs && rows.get(i + n as usize).is_some_and(|r| *r == start + n as usize) {
-                        n += 1;
-                    }
+                    let n = rs.max(1).min(run.get(i).copied().unwrap_or(1));
                     cell.merged = (n > 1 || cs > 1).then_some((n, cs));
                 }
             }
@@ -186,6 +260,27 @@ fn part_table(t: &Table, rows: &[usize], origin: Vec2) -> Table {
     }
 }
 
+/// The table's outline alone, for a table too large to lay out.
+fn outline(t: &Table) -> TableGeom {
+    let rows = t.row_heights.len().min(10_000);
+    let cols = t.col_widths.len().min(10_000);
+    let (w, h) = (edges(&t.col_widths, cols).last().copied().unwrap_or(0.0), edges(&t.row_heights, rows).last().copied().unwrap_or(0.0));
+    let mut g = TableGeom::default();
+    outline_box(&mut g, t.insert.xy(), w, h);
+    g
+}
+
+/// The four sides of a `w` by `h` box hanging down from `o`.
+fn outline_box(g: &mut TableGeom, o: Vec2, w: f64, h: f64) {
+    let p = |x: f64, y: f64| o + Vec2::new(x, -y);
+    let corners = [p(0.0, 0.0), p(w, 0.0), p(w, h), p(0.0, h), p(0.0, 0.0)];
+    for s in corners.windows(2) {
+        if let [a, b] = s {
+            g.lines.push(TableLine { a: *a, b: *b, color: Color::ByBlock, lineweight: Lineweight::ByBlock });
+        }
+    }
+}
+
 /// Lay out one part.
 fn layout(d: &Drawing, t: &Table) -> TableGeom {
     let st = table_style_of(d, t);
@@ -203,14 +298,7 @@ fn layout(d: &Drawing, t: &Table) -> TableGeom {
     }
     let cov = coverage(t);
     if rows.saturating_mul(cols) > MAX_LAYOUT_CELLS || cov.is_err() {
-        let (w, h) = (x_at(cols), y_at(rows));
-        let corners = [p(0.0, 0.0), p(w, 0.0), p(w, h), p(0.0, h), p(0.0, 0.0)];
-        for s in corners.windows(2) {
-            if let [a, b] = s {
-                g.lines.push(TableLine { a: *a, b: *b, color: Color::ByBlock, lineweight: Lineweight::ByBlock });
-            }
-        }
-        return g;
+        return outline(t);
     }
     let k = style_scale(&st, t);
     // Cell styles by name, scaled to the table.
@@ -375,7 +463,7 @@ pub(crate) fn draw(b: &mut Builder, ctx: &Ctx, t: &Table, rgb: Ink, lw: f32) {
     }
     for tx in &g.texts {
         let ts = crate::text_style(ctx.d, &tx.style);
-        let font = cadcraft_fonts::TextFont::resolve(&ts.font);
+        let font = crate::style_font(&ts);
         // Cell content is MTEXT (`\P`, `{\Q15;…}`, `\F…;`): laid out as such, at the cell's
         // alignment point (its numbering is MTEXT's attachment).
         let mp = cadcraft_fonts::MTextParams {
@@ -385,7 +473,8 @@ pub(crate) fn draw(b: &mut Builder, ctx: &Ctx, t: &Table, rgb: Ink, lw: f32) {
             oblique: ts.oblique,
             ..cadcraft_fonts::MTextParams::new(tx.at, tx.height)
         };
-        let layout = cadcraft_fonts::layout_mtext_with(&tx.text, &mp);
+        // A field shows its cached value, as in an MTEXT.
+        let layout = cadcraft_fonts::layout_mtext_with(&cadcraft_doc::fields::display_mtext(&tx.text), &mp);
         for piece in &layout.pieces {
             b.shaped(ctx, style_ink(tx.color, rgb), lw, &piece.shaped);
         }
@@ -425,5 +514,75 @@ mod budget_tests {
         rows.push(101);
         let part = part_table(&t, &rows, Vec2::ZERO);
         assert_eq!(part.cells[0][0].merged, Some((99, 1)));
+    }
+}
+
+#[cfg(test)]
+mod cell_text_tests {
+    use super::*;
+    use cadcraft_doc::{TableBreak, TableCell};
+
+    fn table(rows: usize) -> Table {
+        Table {
+            col_widths: vec![2.0, 3.0],
+            row_heights: vec![1.0; rows],
+            cells: vec![vec![TableCell::default(); 2]; rows],
+            title: true,
+            header: true,
+            ..Table::default()
+        }
+    }
+
+    /// The box a cell is edited in is the box the table draws its text in (#3136).
+    #[test]
+    fn a_cells_text_box_matches_the_drawn_text() {
+        let d = Drawing::default();
+        let mut t = table(5);
+        t.cells[0][1].text = "a".into();
+        t.cells[4][0].text = "bc".into();
+        let g = table_geometry(&d, &t);
+        for (row, col) in [(0, 1), (4, 0)] {
+            let edited = table_cell_text(&d, &t, row, col).expect("cell");
+            let drawn = g.texts.iter().find(|x| x.row == row && x.col == col).expect("drawn text");
+            assert_eq!(&edited.text, drawn, "cell {row},{col}");
+            assert!(edited.width > 0.0);
+        }
+    }
+
+    /// An empty cell has a box too: a double-click on it opens the editor.
+    #[test]
+    fn an_empty_cell_has_its_style_box() {
+        let d = Drawing::default();
+        let t = table(3);
+        let cell = table_cell_text(&d, &t, 2, 1).expect("cell");
+        assert!(cell.text.text.is_empty());
+        // Row 2 is a data row: its text starts at the left margin and is centred down the row,
+        // which is 2..5 wide and 2..3 down.
+        assert_eq!(cell.text.attach, 4);
+        assert!((cell.text.at.x - (2.0 + 0.06)).abs() < 1e-12, "{}", cell.text.at.x);
+        assert!((cell.text.at.y + 2.5).abs() < 1e-12, "{}", cell.text.at.y);
+        assert_eq!(cell.text.height, 0.18);
+        assert!((cell.width - (3.0 - 2.0 * 0.06)).abs() < 1e-12);
+    }
+
+    /// A broken table edits the row in the part that shows it.
+    #[test]
+    fn a_broken_tables_cell_box_is_in_its_part() {
+        let d = Drawing::default();
+        let mut t = table(8);
+        t.breaks = Some(TableBreak { enabled: true, height: 4.0, spacing: 1.0, ..TableBreak::default() });
+        t.cells[6][0].text = "x".into();
+        let g = table_geometry(&d, &t);
+        let edited = table_cell_text(&d, &t, 6, 0).expect("cell");
+        let drawn = g.texts.iter().find(|x| x.row == 6 && x.col == 0).expect("drawn text");
+        assert_eq!(&edited.text, drawn);
+    }
+
+    #[test]
+    fn a_cell_outside_the_grid_has_no_box() {
+        let d = Drawing::default();
+        let t = table(2);
+        assert_eq!(table_cell_text(&d, &t, 2, 0), None);
+        assert_eq!(table_cell_text(&d, &t, 0, 2), None);
     }
 }

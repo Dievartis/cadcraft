@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .interactive(|_| Ok(Box::new(Audit))),
         CommandSpec::new("recover", "Recover...", run_recover)
             .menu(&["File", "Drawing Utilities", "Recover..."])
-            .params("{path, copy?: bool (an unsaved copy without a file name), title?} | {data: base64, name} → {index, uid, errors, fixed, issues, message}")
+            .params("{path, copy?: bool (an unsaved copy without a file name), title?} | {data: base64, name} → {index, uid, errors, fixed, issues, warnings: what reading the file left out, message}")
             .enabled(always)
             .noundo()
             .interactive(|_| Ok(Box::new(Recover))),
@@ -108,12 +108,18 @@ fn run_recover(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let hooks = file::io().ok_or_else(|| bad("recover", "file formats are not available in this build"))?;
     let d = (hooks.read)(&bytes, &name).map_err(|e| bad("recover", format!("{name} can't be read: {e}")))?;
+    // What reading the file left out (a truncated DXF, DWG records that wouldn't decode) is told
+    // here as OPEN tells it, or a partial read would pass for a complete one (#3017).
+    let notes = d.read_notes.clone();
     let title = match str_param(p, "title") {
         Some(t) => t.to_string(),
         None => std::path::Path::new(&name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()),
     };
     let copy = bool_or(p, "copy", false);
     let i = s.open_drawing(d, &title, if copy { None } else { path });
+    for note in &notes {
+        s.echo(note.clone());
+    }
     let st = s.state_mut()?;
     let report = crate::audit::fix(Arc::make_mut(&mut st.doc));
     if report.issues.is_empty() {
@@ -131,9 +137,11 @@ fn run_recover(s: &mut Session, p: &Value) -> Result<Value> {
     let mut r = report.to_json();
     r["index"] = json!(i);
     r["uid"] = json!(uid);
+    r["warnings"] = json!(notes);
     Ok(r)
 }
 
+/// Write the report to the `.adt` file beside the saved drawing, held to the automation roots.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_audit_log(s: &Session, report: &crate::audit::Report) {
     let (path_str, title) = match s.state() {
@@ -143,6 +151,10 @@ fn write_audit_log(s: &Session, report: &crate::audit::Report) {
     // An unsaved drawing has no folder of its own to hold the log.
     let Some(path) = &path_str else { return };
     let adt_path = std::path::PathBuf::from(path).with_extension("adt");
+    if let Err(e) = crate::file_access::check_write(&adt_path) {
+        log::warn!("AUDITCTL: not writing audit log {}: {e}", adt_path.display());
+        return;
+    }
     let content = report.format_adt(&title, path_str.as_deref());
     // Write through an exclusively-created temporary and rename over the companion path, so a
     // planted `.adt` symlink beside the drawing cannot redirect the report onto another file
@@ -156,10 +168,13 @@ fn write_audit_log(s: &Session, report: &crate::audit::Report) {
 fn write_audit_log(_: &Session, _: &crate::audit::Report) {}
 
 #[cfg(not(target_arch = "wasm32"))]
+/// The bytes of the file at `path`, once the automation roots allow reading it.
 fn read_path(cmd: &str, path: &str) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| bad(cmd, format!("{path}: {e}")))
+    crate::file_access::check_read(path).map_err(|e| bad(cmd, e))?;
+    crate::capped_read::read_capped(std::path::Path::new(path), file::MAX_DRAWING_BYTES).map_err(|e| bad(cmd, format!("{path}: {e}")))
 }
 
+/// The bytes of the drawing at `path`, held to the automation roots.
 #[cfg(target_arch = "wasm32")]
 fn read_path(cmd: &str, _path: &str) -> Result<Vec<u8>> {
     Err(bad(cmd, "paths are not available on the web; pass `data`"))

@@ -12,9 +12,11 @@
 use std::collections::HashMap;
 
 use cadcraft_color::Color;
-use cadcraft_doc::{ArrayParams, AssocSnap, Constraint, DimAssoc, DimStyle, Handle, LayerState, Parametric, PlotStyleTable};
-use cadcraft_dxf::{Tag, Version};
+use cadcraft_doc::{
+    ArrayParams, AssocSnap, Constraint, DimAssoc, DimStyle, Handle, LayerState, Parametric, PlotStyleTable, TerminalModel, WallStyle,
+};
 use cadcraft_render::Arrowhead;
+use craft_dxf::{Tag, Version};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -35,6 +37,135 @@ pub(crate) const PLOT_STYLE_NAMES_KEY: &str = "ACAD_PLOTSTYLENAME";
 pub(crate) const HANDSEED_KEY: &str = "CADCRAFT_HANDSEED";
 /// Named-object-dictionary key of the XRECORD holding the current multileader style.
 pub(crate) const MLEADER_STYLE_KEY: &str = "CADCRAFT_MLEADERSTYLE";
+/// Named-object-dictionary key of the drawing's wall styles XRECORD.
+pub(crate) const WALL_STYLES_KEY: &str = "CADCRAFT_WALLSTYLES";
+/// Most wall styles read from a file.
+pub(crate) const MAX_WALL_STYLES: usize = 10_000;
+/// Named-object-dictionary key of the drawing's air terminal models XRECORD.
+pub(crate) const AIR_TERMINAL_MODELS_KEY: &str = "CADCRAFT_AIRTERMINALMODELS";
+/// Most air terminal models read from a file.
+pub(crate) const MAX_AIR_TERMINAL_MODELS: usize = 10_000;
+/// Named-object-dictionary key of the XRECORD that says which colours the pipes and ducts are drawn in (written when they are not the plan's).
+pub(crate) const COLOUR_CONVENTION_KEY: &str = "CADCRAFT_COLOURCONV";
+/// Named-object-dictionary key of the XRECORD that keeps the pages of PDFs attached in a browser.
+pub(crate) const RASTERS_KEY: &str = "CADCRAFT_RASTERS";
+/// The paths of the rasters made in memory from a PDF page attached without a file (the web): the only ones the drawing has to keep, since the
+/// others are read again from their files.
+pub(crate) const PDF_PAGE_PREFIX: &str = "pdf-underlay:";
+/// Whether the pixels at `path` are kept in the file: a PDF page attached without a file, or a picture of a title block.
+fn kept_raster(path: &str) -> bool {
+    path.starts_with(PDF_PAGE_PREFIX) || path.starts_with(cadcraft_doc::TITLEBLOCK_IMAGE_PREFIX)
+}
+
+/// Most pages kept, and most base64 text for all of them (a page is at most 4096 pixels wide).
+const MAX_KEPT_PAGES: usize = 64;
+const MAX_KEPT_TEXT: usize = 40 << 20;
+
+#[derive(Serialize, Deserialize)]
+struct KeptPage {
+    path: String,
+    /// The page as a PNG file, in base64.
+    png: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RastersPayload {
+    version: u32,
+    #[serde(default)]
+    pages: Vec<KeptPage>,
+}
+
+/// JSON chunks for the pages of PDFs attached without a file, or `None` when the drawing has none.
+pub(crate) fn raster_chunks(rasters: &cadcraft_doc::Rasters) -> Option<Vec<String>> {
+    use base64::Engine as _;
+    let mut pages = Vec::new();
+    let mut total = 0usize;
+    for (path, raster) in rasters.iter().filter(|(p, _)| kept_raster(p)).take(MAX_KEPT_PAGES) {
+        let Ok(png) = crate::raster::encode_png(raster) else { continue };
+        let png = base64::engine::general_purpose::STANDARD.encode(png);
+        total = total.saturating_add(png.len());
+        if total > MAX_KEPT_TEXT {
+            break;
+        }
+        pages.push(KeptPage { path: path.to_string(), png });
+    }
+    if pages.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&RastersPayload { version: 1, pages }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// The pages kept in the rasters XRECORD text; `None` when it is not a payload we understand. A page that does not decode is left out.
+pub(crate) fn parse_rasters(text: &str) -> Option<Vec<(String, cadcraft_doc::Raster)>> {
+    use base64::Engine as _;
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: RastersPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for page in p.pages.into_iter().take(MAX_KEPT_PAGES) {
+        if !kept_raster(&page.path) {
+            continue;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(page.png.as_bytes()) else { continue };
+        if let Ok(raster) = crate::raster::decode(&bytes) {
+            out.push((page.path, raster));
+        }
+    }
+    Some(out)
+}
+
+/// Named-object-dictionary key of the drawing's cable types XRECORD.
+pub(crate) const CABLE_TYPES_KEY: &str = "CADCRAFT_CABLETYPES";
+/// Named-object-dictionary key of the drawing's pipework part models XRECORD.
+pub(crate) const PART_MODELS_KEY: &str = "CADCRAFT_PARTMODELS";
+/// Most pipework part models read from a file.
+pub(crate) const MAX_PART_MODELS: usize = cadcraft_doc::MAX_USER_PART_MODELS;
+/// Named-object-dictionary key of the drawing's pipe network styles XRECORD.
+pub(crate) const NETWORK_STYLES_KEY: &str = "CADCRAFT_NETWORKSTYLES";
+/// Most pipe network styles read from a file.
+pub(crate) const MAX_NETWORK_STYLES: usize = cadcraft_doc::MAX_NETWORKS;
+
+/// Named-object-dictionary key of the XRECORD holding model space's current UCS name ($UCSNAME,
+/// which the DWG bridge drops).
+pub(crate) const UCS_NAME_KEY: &str = "CADCRAFT_UCSNAME";
+
+/// Whether the UCS at `origin` with axes `x`, `y` is exactly the named UCS `u` (to rounding):
+/// only then is the current UCS still that named one, read or written. The origin may differ by
+/// printing round-off only: we write the shortest exact form and other programs 15–16
+/// significant digits (half a unit in the 15th is 5e-16 of the value), so 1e-14 of the value,
+/// plus 1e-9 near the World origin, covers it while even 1e12 away a 0.5 move is a different UCS.
+/// The axes match to 1e-9 of their length, so short axes turned to another direction don't.
+pub(crate) fn is_named_frame(u: &cadcraft_doc::Ucs, origin: cadcraft_geom::Vec3, x: cadcraft_geom::Vec3, y: cadcraft_geom::Vec3) -> bool {
+    let axis = |a: cadcraft_geom::Vec3, b: cadcraft_geom::Vec3| (a - b).len() <= 1e-9 * a.len().max(b.len());
+    (origin - u.origin).len() <= 1e-9 + 1e-14 * origin.len() && axis(x, u.x_axis) && axis(y, u.y_axis)
+}
+
+/// The UCS table record named `name` whose frame the UCS at `origin`, `x`, `y` still is: the only
+/// case in which a current UCS (model space's or a layout's, read or written) keeps that name.
+pub(crate) fn named_ucs<'a>(
+    ucss: &'a [cadcraft_doc::Ucs],
+    name: &str,
+    origin: cadcraft_geom::Vec3,
+    x: cadcraft_geom::Vec3,
+    y: cadcraft_geom::Vec3,
+) -> Option<&'a cadcraft_doc::Ucs> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    ucss.iter().find(|u| u.name.eq_ignore_ascii_case(name) && is_named_frame(u, origin, x, y))
+}
+
+/// Whether `x` and `y` can be a UCS's axes: finite, not zero and not along each other (relative
+/// to their lengths, so short but square axes are fine). Read and written by the same rule.
+pub(crate) fn usable_axes(x: cadcraft_geom::Vec3, y: cadcraft_geom::Vec3) -> bool {
+    x.is_finite() && y.is_finite() && x.len() > 1e-12 && y.len() > 1e-12 && x.cross(y).len() > 1e-9 * x.len() * y.len()
+}
 /// Most plot style tables and plot style names read from a file.
 pub(crate) const MAX_PLOT_STYLE_TABLES: usize = 1000;
 pub(crate) const MAX_PLOT_STYLE_NAMES: usize = 100_000;
@@ -586,6 +717,41 @@ pub(crate) fn read_layer_colors(tags: &[Tag]) -> Vec<(String, Color)> {
     names.as_chunks::<2>().0.iter().filter_map(|[name, color]| Some((name.clone(), Color::parse(color)?))).collect()
 }
 
+/// A viewport's named and base UCS as CADCraft xdata: `1000 VPUCS`, `1002 {`, `1000 named`,
+/// `1000 base` (empty for none), `1002 }`. Groups 345 and 346 say the same, but the DWG bridge
+/// drops them.
+pub(crate) fn ucs_xdata(named: Option<&str>, base: Option<&str>) -> Vec<Tag> {
+    vec![Tag::s(1000, "VPUCS"), Tag::s(1002, "{"), Tag::s(1000, named.unwrap_or_default()), Tag::s(1000, base.unwrap_or_default()), Tag::s(1002, "}")]
+}
+
+/// The named and base UCS written by [`ucs_xdata`]; `(None, None)` for files from other writers.
+pub(crate) fn read_ucs_names(tags: &[Tag]) -> (Option<String>, Option<String>) {
+    let list = xdata_list(xdata(tags, APP), "VPUCS");
+    let mut names = list.iter().filter(|t| t.code == 1000).map(Tag::str).map(|s| Some(s).filter(|s| !s.trim().is_empty()));
+    (names.next().flatten(), names.next().flatten())
+}
+
+/// A copy of a viewport's unmodelled groups ([`cadcraft_doc::Viewport::extra`]) that aren't
+/// references, as CADCraft xdata: `1000 VPEXTRA`, `1002 {`, then per group `1000 code` and
+/// `1000 value`, `1002 }`. The groups themselves are in the record; the DWG bridge drops some
+/// of them (the plot style sheet, shade plot and lighting), and this copy brings them back.
+pub(crate) fn extra_xdata(extra: &[cadcraft_doc::RawTag]) -> Vec<Tag> {
+    let mut v = vec![Tag::s(1000, "VPEXTRA"), Tag::s(1002, "{")];
+    for t in extra.iter().filter(|t| !crate::dxf_raw::is_pointer(t.code)) {
+        v.push(Tag::s(1000, t.code.to_string()));
+        v.push(Tag::s(1000, t.value.clone()));
+    }
+    v.push(Tag::s(1002, "}"));
+    v
+}
+
+/// The groups written by [`extra_xdata`]; empty for files from other writers, bad pairs skipped.
+pub(crate) fn read_extra(tags: &[Tag]) -> Vec<(i32, String)> {
+    let list = xdata_list(xdata(tags, APP), "VPEXTRA");
+    let items: Vec<String> = list.iter().take(MAX_XDATA_ITEMS * 2).filter(|t| t.code == 1000).map(Tag::str).collect();
+    items.as_chunks::<2>().0.iter().filter_map(|[code, value]| Some((code.trim().parse::<i32>().ok()?, value.clone()))).collect()
+}
+
 const POINT_NAMES: [&str; 5] = ["defpt", "p13", "p14", "p15", "p16"];
 
 /// Associativity links from CADCraft xdata; malformed links are skipped.
@@ -730,6 +896,236 @@ pub(crate) fn layer_state_chunks(states: &[LayerState]) -> Option<Vec<String>> {
     Some(json_chunks(&json))
 }
 
+/// The drawing's wall styles stored in the `CADCRAFT_WALLSTYLES` XRECORD.
+#[derive(Serialize, Deserialize)]
+struct WallStylesPayload {
+    version: u32,
+    #[serde(default)]
+    styles: Vec<WallStyle>,
+}
+
+/// JSON chunks for the wall styles XRECORD, or `None` when the drawing defines no wall style.
+pub(crate) fn wall_style_chunks(styles: &[WallStyle]) -> Option<Vec<String>> {
+    if styles.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&WallStylesPayload { version: 1, styles: styles.to_vec() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// Parse the wall styles XRECORD text: the valid styles, names trimmed, the first of each name
+/// (case-insensitive); `None` when it is not a payload we understand.
+pub(crate) fn parse_wall_styles(text: &str) -> Option<Vec<WallStyle>> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: WallStylesPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.styles.len() > MAX_WALL_STYLES {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<WallStyle> = Vec::with_capacity(p.styles.len());
+    for mut s in p.styles {
+        s.name = s.name.trim().to_string();
+        if s.validate().is_ok() && seen.insert(s.name.to_lowercase()) {
+            out.push(s);
+        }
+    }
+    Some(out)
+}
+
+/// The drawing's air terminal models stored in the `CADCRAFT_AIRTERMINALMODELS` XRECORD.
+#[derive(Serialize, Deserialize)]
+struct AirTerminalModelsPayload {
+    version: u32,
+    #[serde(default)]
+    models: Vec<TerminalModel>,
+}
+
+/// JSON chunks for the air terminal models XRECORD, or `None` when the drawing defines none.
+pub(crate) fn air_terminal_model_chunks(models: &[TerminalModel]) -> Option<Vec<String>> {
+    if models.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&AirTerminalModelsPayload { version: 1, models: models.to_vec() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// Parse the air terminal models XRECORD text: the valid models, names trimmed, the first of
+/// each name (case-insensitive); `None` when it is not a payload we understand.
+pub(crate) fn parse_air_terminal_models(text: &str) -> Option<Vec<TerminalModel>> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: AirTerminalModelsPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.models.len() > MAX_AIR_TERMINAL_MODELS {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<TerminalModel> = Vec::with_capacity(p.models.len());
+    for mut m in p.models {
+        m.name = m.name.trim().to_string();
+        if m.validate().is_ok() && seen.insert(m.name.to_lowercase()) {
+            out.push(m);
+        }
+    }
+    Some(out)
+}
+
+/// Named-object-dictionary key of the drawing's own equipment models XRECORD.
+pub(crate) const EQUIPMENT_MODELS_KEY: &str = "CADCRAFT_EQUIPMODELS";
+
+#[derive(Serialize, Deserialize)]
+struct EquipmentModelsPayload {
+    version: u32,
+    #[serde(default)]
+    models: Vec<cadcraft_doc::EquipmentModel>,
+}
+
+/// JSON chunks for the equipment models XRECORD, or `None` when the drawing keeps none of its own.
+pub(crate) fn equipment_model_chunks(models: &[cadcraft_doc::EquipmentModel]) -> Option<Vec<String>> {
+    if models.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&EquipmentModelsPayload { version: 1, models: models.to_vec() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// The valid models of the equipment models XRECORD text, the first of each name; `None` when it is not a payload we understand.
+pub(crate) fn parse_equipment_models(text: &str) -> Option<Vec<cadcraft_doc::EquipmentModel>> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: EquipmentModelsPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.models.len() > cadcraft_doc::MAX_EQUIPMENT_MODELS {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(p.models.len());
+    for mut m in p.models {
+        m.name = m.name.trim().to_string();
+        if m.validate() && seen.insert(m.name.to_lowercase()) {
+            out.push(m);
+        }
+    }
+    Some(out)
+}
+
+/// The drawing's cable types stored in the `CADCRAFT_CABLETYPES` XRECORD.
+#[derive(Serialize, Deserialize)]
+struct CableTypesPayload {
+    version: u32,
+    #[serde(default)]
+    types: Vec<cadcraft_doc::CableType>,
+}
+
+/// JSON chunks for the cable types XRECORD, or `None` when the drawing defines none.
+pub(crate) fn cable_type_chunks(types: &[cadcraft_doc::CableType]) -> Option<Vec<String>> {
+    if types.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&CableTypesPayload { version: 1, types: types.to_vec() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// Parse the cable types XRECORD text: the valid types, names trimmed, the first of each name (case-insensitive); `None` when it is not a payload we understand.
+pub(crate) fn parse_cable_types(text: &str) -> Option<Vec<cadcraft_doc::CableType>> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: CableTypesPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.types.len() > cadcraft_doc::MAX_CABLE_TYPES {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(p.types.len());
+    for mut t in p.types {
+        t.name = t.name.trim().to_string();
+        if t.validate() && seen.insert(t.name.to_lowercase()) {
+            out.push(t);
+        }
+    }
+    Some(out)
+}
+
+/// The drawing's pipework part models stored in the `CADCRAFT_PARTMODELS` XRECORD.
+#[derive(Serialize, Deserialize)]
+struct PartModelsPayload {
+    version: u32,
+    #[serde(default)]
+    models: Vec<cadcraft_doc::PartTemplate>,
+}
+
+/// JSON chunks for the part models XRECORD, or `None` when the drawing defines none.
+pub(crate) fn part_model_chunks(models: &[cadcraft_doc::PartTemplate]) -> Option<Vec<String>> {
+    if models.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&PartModelsPayload { version: 1, models: models.to_vec() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// Parse the part models XRECORD text: the valid models, names trimmed, the first of each name (case-insensitive); `None`
+/// when it is not a payload we understand.
+pub(crate) fn parse_part_models(text: &str) -> Option<Vec<cadcraft_doc::PartTemplate>> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: PartModelsPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.models.len() > MAX_PART_MODELS {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(p.models.len());
+    for mut m in p.models {
+        m.name = m.name.trim().to_string();
+        if !m.name.is_empty() && m.params.validate().is_ok() && seen.insert(m.name.to_lowercase()) {
+            out.push(m);
+        }
+    }
+    Some(out)
+}
+
+/// The drawing's pipe network styles stored in the `CADCRAFT_NETWORKSTYLES` XRECORD.
+#[derive(Serialize, Deserialize)]
+struct NetworkStylesPayload {
+    version: u32,
+    #[serde(default)]
+    styles: Vec<cadcraft_doc::NetworkStyle>,
+}
+
+/// JSON chunks for the network styles XRECORD, or `None` when the drawing has none.
+pub(crate) fn network_style_chunks(styles: &[cadcraft_doc::NetworkStyle]) -> Option<Vec<String>> {
+    if styles.is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(&NetworkStylesPayload { version: 1, styles: styles.to_vec() }).ok()?;
+    Some(json_chunks(&json))
+}
+
+/// Parse the network styles XRECORD text: the styles with a usable name, the first of each name (case-insensitive); `None` when it is not
+/// a payload we understand.
+pub(crate) fn parse_network_styles(text: &str) -> Option<Vec<cadcraft_doc::NetworkStyle>> {
+    if text.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let p: NetworkStylesPayload = serde_json::from_str(text).ok()?;
+    if p.version != 1 || p.styles.len() > MAX_NETWORK_STYLES {
+        return None;
+    }
+    let mut out: Vec<cadcraft_doc::NetworkStyle> = Vec::with_capacity(p.styles.len());
+    for mut st in p.styles {
+        st.name = st.name.trim().to_string();
+        if !st.name.is_empty()
+            && st.name.chars().count() <= cadcraft_doc::MAX_NETWORK_NAME_CHARS
+            && !out.iter().any(|o| cadcraft_doc::same_network(&o.name, &st.name))
+        {
+            out.push(st);
+        }
+    }
+    Some(out)
+}
+
 /// Parse the layer states XRECORD text; `None` when it is not a payload we understand.
 pub(crate) fn parse_layer_states(text: &str) -> Option<Vec<LayerState>> {
     if text.len() > MAX_PAYLOAD {
@@ -844,15 +1240,33 @@ pub(crate) fn apply_anno(d: &mut cadcraft_doc::Drawing, p: AnnoPayload) {
             std::sync::Arc::make_mut(b).annotative = true;
         }
     }
+    // Which layout holds each paper space object, found once: `modify_entity` searches every
+    // layout for a handle model space lacks, which a long list of missing handles made quadratic.
+    let mut in_layout: std::collections::HashMap<Handle, usize> = Default::default();
+    if !p.objects.is_empty() {
+        // First layout wins, as `modify_entity` did.
+        for (i, l) in d.layouts.iter().enumerate() {
+            for h in l.entities.handles() {
+                in_layout.entry(h).or_insert(i);
+            }
+        }
+    }
     for o in p.objects {
         let Some(h) = Handle::parse_hex(&o.handle) else { continue };
+        let store = if d.model.contains(h) {
+            &mut d.model
+        } else if let Some(l) = in_layout.get(&h).and_then(|&i| d.layouts.get_mut(i)) {
+            &mut l.entities
+        } else {
+            continue;
+        };
         let mut scales: Vec<cadcraft_doc::AnnoScale> = Vec::new();
         for s in o.scales.into_iter().filter(|s| s.is_valid() && !s.name.trim().is_empty()) {
             if scales.len() < cadcraft_doc::MAX_SCALES && !scales.iter().any(|x| x.name.eq_ignore_ascii_case(&s.name)) {
                 scales.push(s);
             }
         }
-        let _ = d.modify_entity(h, |e| {
+        store.modify(h, |e| {
             if cadcraft_doc::can_be_annotative(&e.kind) {
                 e.common.anno_scales = scales;
             }
@@ -881,6 +1295,23 @@ pub(crate) fn parse_constraints(text: &str) -> Option<(Vec<Constraint>, Parametr
     Some((p.constraints, p.parametric))
 }
 
+/// A view centre as a file stores it (VIEWPORT and VPORT group 12, VIEW group 10), as the
+/// drawing point at the middle of the view. The stored centre is in display coordinates: their
+/// origin is the view's `target` (VIEWPORT and VPORT group 17, VIEW group 12) and their axes are
+/// turned by the view's `twist` (radians). Turning back keeps a twisted view on its part of the
+/// drawing however far that is from the origin; a non-finite result keeps the stored centre.
+pub(crate) fn dcs_center_to_model(c: cadcraft_geom::Vec2, twist: f64, target: cadcraft_geom::Vec2) -> cadcraft_geom::Vec2 {
+    let m = c.rotate(-twist) + if target.is_finite() { target } else { cadcraft_geom::Vec2::ZERO };
+    if m.is_finite() { m } else { c }
+}
+
+/// The display-coordinate view centre a file stores for the drawing point `m` at the middle of
+/// a view with `twist`, its target at the origin (the inverse of [`dcs_center_to_model`]).
+pub(crate) fn model_center_to_dcs(m: cadcraft_geom::Vec2, twist: f64) -> cadcraft_geom::Vec2 {
+    let c = m.rotate(twist);
+    if c.is_finite() { c } else { m }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +1330,19 @@ mod tests {
         assert!(arrow_block_name("").is_none());
         assert!(arrow_block_name("nonsense").is_none());
         assert!(is_standard_arrow("_dot"));
+    }
+
+    /// A named UCS with very short axes is matched by its own axes only, not by the same short
+    /// axes turned another way; unit axes still match to rounding.
+    #[test]
+    fn named_frame_axes_match_relative_to_their_length() {
+        use cadcraft_geom::Vec3;
+        let ucs = |x: Vec3, y: Vec3| cadcraft_doc::Ucs { name: "A".into(), origin: Vec3::ZERO, x_axis: x, y_axis: y };
+        let tiny = ucs(Vec3::new(1e-10, 0.0, 0.0), Vec3::new(0.0, 1e-10, 0.0));
+        assert!(is_named_frame(&tiny, Vec3::ZERO, tiny.x_axis, tiny.y_axis));
+        assert!(!is_named_frame(&tiny, Vec3::ZERO, Vec3::new(0.0, 1e-10, 0.0), Vec3::new(-1e-10, 0.0, 0.0)));
+        let unit = ucs(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        assert!(is_named_frame(&unit, Vec3::ZERO, Vec3::new(1.0, 1e-12, 0.0), Vec3::new(-1e-12, 1.0, 0.0)));
+        assert!(!is_named_frame(&unit, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)));
     }
 }

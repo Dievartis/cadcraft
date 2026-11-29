@@ -1,6 +1,6 @@
 //! CADCraft desktop app.
 //!
-//! Usage: `cadcraft [--control <port>] [--sample] [files…]` (`cadcraft --help` lists the rest; see [`launch_args`])
+//! Usage: `cadcraft [--control <port>] [--sample] [--new-window] [files…]` (`cadcraft --help` lists the rest; see [`launch_args`])
 //!
 //! `--control <port>` (or `CADCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server:
 //! `{"id":1,"method":"cmdline.input","params":{"text":"circle 0,0 5"}}` → `{"id":1,"ok":true,…}`.
@@ -23,13 +23,18 @@ mod launch_args;
 mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
+mod portable;
+#[cfg(target_os = "macos")]
+mod sheet;
+mod single_instance;
 mod spacemouse;
+mod start_failure;
 mod system_animations;
 mod workspace;
 
 use cadcraft_engine::Session;
 use cadcraft_ui_egui::switch::Switch;
-use cadcraft_ui_egui::{CadApp, Services, i18n};
+use cadcraft_ui_egui::{CadApp, Pick, Services, i18n};
 
 struct App {
     cad: CadApp,
@@ -40,6 +45,11 @@ struct App {
     system_animations: system_animations::SystemAnimations,
     workspace: workspace::Workspace,
     workspace_error: Option<String>,
+    /// `App::ui` ran after the last `App::logic`. A logic-only tick (window minimized or occluded) leaves it false, and
+    /// the next `logic` shows the system cursor.
+    ui_since_logic: bool,
+    /// The first CADCraft of this sign-in: files that later launches hand over (Windows).
+    single_instance: Option<single_instance::Server>,
     #[cfg(target_os = "macos")]
     native_menu: Option<native_menu::NativeMenu>,
     /// `CADCRAFT_NO_NATIVE_MENU`: the menus stay inside the window.
@@ -49,6 +59,54 @@ struct App {
     #[cfg(target_os = "macos")]
     movable: Option<bool>,
 }
+
+impl App {
+    /// The system cursor is hidden over the drawing area, where the drawn crosshair is the pointer (as in games). macOS
+    /// shake-to-locate reveals a cursor that is only made transparent, so it is hidden with AppKit. Only while the window
+    /// has focus, so it never stays hidden over other apps.
+    fn update_system_cursor(&mut self, ctx: &egui::Context) {
+        let hide = self.cad.canvas.hide_system_cursor && ctx.input(|i| i.focused);
+        apply_system_cursor(hide);
+    }
+}
+
+/// The system cursor must be shown now, from `App::logic`: the window is hidden (minimized or occluded) or has lost
+/// focus, or the last logic tick never reached `App::ui`. eframe runs only `logic` while the window is hidden, so
+/// `App::update_system_cursor` would never get to show a hidden cursor and it would stay hidden over other apps.
+fn system_cursor_must_show(viewport: &egui::ViewportInfo, focused: bool, ui_since_logic: bool) -> bool {
+    viewport.visible() == Some(false) || !focused || !ui_since_logic
+}
+
+/// The system cursor is hidden over the drawing area (see `App::update_system_cursor`). Global, so the native file
+/// dialogs (`services`) can show it while they are open.
+static SYSTEM_CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn apply_system_cursor(hide: bool) {
+    if SYSTEM_CURSOR_HIDDEN.swap(hide, std::sync::atomic::Ordering::Relaxed) != hide {
+        set_system_cursor_hidden(hide);
+    }
+}
+
+/// Run a native file dialog with the system cursor shown: it is modal and blocks the frame loop, so a cursor hidden
+/// over the drawing area would stay hidden over the dialog. The next frame hides it again if the pointer is still
+/// over the drawing area.
+fn with_system_cursor<T>(dialog: impl FnOnce() -> T) -> T {
+    apply_system_cursor(false);
+    dialog()
+}
+
+/// Each hide is matched by one unhide: `apply_system_cursor` calls this only when the state changes.
+#[cfg(target_os = "macos")]
+fn set_system_cursor_hidden(hide: bool) {
+    if hide {
+        objc2_app_kit::NSCursor::hide();
+    } else {
+        objc2_app_kit::NSCursor::unhide();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_system_cursor_hidden(_hide: bool) {}
 
 impl App {
     /// `ctx` is `None` only for the final attempt at exit.
@@ -84,9 +142,25 @@ fn follow_desktop(raw: &mut egui::RawInput, desktop: Option<egui::Theme>) {
 impl eframe::App for App {
     /// eframe logic callback: syncs the OS animation setting and runs `CadApp::logic`; when the pass index is 0 (the first pass or a hidden tick) it also installs/polls the macOS native menu, polls the spacemouse and persists the workspace; a quit request closes the viewport.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Read from the raw input: a logic-only tick updates the viewport info and focus there, but not the ui input.
+        let (viewport, focused) = ctx.input(|i| (i.raw.viewport().clone(), i.raw.focused));
+        if system_cursor_must_show(&viewport, focused, std::mem::replace(&mut self.ui_since_logic, false)) {
+            apply_system_cursor(false);
+        }
         self.cad.system_animations = self.system_animations.current();
+        // Files another launch handed over open as tabs here, and the window comes forward.
+        if let Some(server) = &self.single_instance {
+            let paths = server.take_paths();
+            if !paths.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                for p in &paths {
+                    self.cad.open_path(p);
+                }
+            }
+        }
         // Consume control/open/screenshot queues and time-based autosave, including hidden ticks.
-        self.cad.logic(ctx);
+        self.cad.guarded_logic(ctx);
         // Host frame work runs here, once per frame, and so also on a hidden logic-only tick (which
         // never reaches `App::ui`): native menus stay current, the spacemouse still navigates and a
         // workspace changed while hidden is persisted. `current_pass_index()` is zero on the first
@@ -116,18 +190,23 @@ impl eframe::App for App {
         cadcraft_ui_egui::cmdline::capture_tab(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.cad.ui(ui);
+        self.cad.canvas.hide_system_cursor = false;
+        self.cad.guarded_ui(ui);
         #[cfg(target_os = "macos")]
         craft_window::title_bar::sync_movable(ui.ctx(), &mut self.movable);
+        self.update_system_cursor(ui.ctx());
+        self.ui_since_logic = true;
     }
     /// A normal exit: the workspace is saved, and this run's autosave files are not needed (a
     /// crash leaves them for recovery).
     fn on_exit(&mut self) {
+        apply_system_cursor(false);
         self.persist_workspace(None);
         self.cad.cancel_screenshots();
         self.cad.shutdown_autosave();
     }
-    /// Preferences (the interface theme) survive restarts; window and egui state are not kept.
+    /// Preferences (the interface theme) survive restarts; eframe saves the window state itself
+    /// (`persist_window`); egui state is not kept.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(cadcraft_ui_egui::options::PROFILE_KEY, self.cad.profile_json());
         storage.set_string(cadcraft_ui_egui::PREFS_KEY, self.cad.prefs_json());
@@ -145,6 +224,7 @@ pub fn install_io() {
         write: |d, name| cadcraft_io::write(d, name).map_err(|e| e.to_string()),
         plot: Some(|d, space, opts| cadcraft_io::plotter::plot(d, space, opts).map_err(|e| e.to_string())),
     });
+    cadcraft_engine::cmd::file::set_image_decoder(|b| cadcraft_io::raster::decode(b).map_err(|e| e.to_string()));
     cadcraft_engine::cmd::file::set_write_as(|d, name, o| {
         cadcraft_io::write_with(d, name, &cadcraft_io::SaveOptions { version: o.version, binary: o.binary }).map_err(|e| e.to_string())
     });
@@ -153,51 +233,203 @@ pub fn install_io() {
         groups: cadcraft_io::entity_groups,
         entity: cadcraft_io::entity_from_groups,
     });
+    // ... and non-graphic objects (tables, dictionaries, layouts) as DXF records.
+    cadcraft_engine::cmd::file::set_object_records(cadcraft_io::object_records);
+    cadcraft_engine::cmd::file::set_proxies_lost(cadcraft_io::proxies_lost);
+    // PDF underlays read their pages.
+    cadcraft_engine::cmd::underlay::set_pdf(cadcraft_engine::cmd::underlay::PdfHooks {
+        page: cadcraft_io::pdf_read::page_info,
+        render: cadcraft_io::pdf_read::render_page,
+        lines: cadcraft_io::pdf_read::page_lines,
+        region: cadcraft_io::pdf_read::render_page_region,
+        layers: cadcraft_io::pdf_layers::layer_list,
+        with_layers: cadcraft_io::pdf_layers::apply_layers,
+    });
+    // ... and non-graphic objects (tables, dictionaries, layouts) as DXF records.
+    cadcraft_engine::cmd::file::set_object_records(cadcraft_io::object_records);
+    // What a DXF before 2007 leaves out for its proxies' string streams (#3229).
+    cadcraft_engine::cmd::file::set_proxies_lost(cadcraft_io::proxies_lost);
 }
 
 fn services() -> Services {
     Services {
-        pick_open: Some(Box::new(|| {
-            rfd::FileDialog::new()
-                .add_filter(i18n::t("Drawings (DWG, DXF)"), &["dwg", "dxf", "dwt"])
-                .add_filter(i18n::t("SVG drawings (SVG, SVGZ)"), &["svg", "svgz"])
-                .add_filter(i18n::t("All files"), &["*"])
-                .pick_file()
-                .map(|p| p.to_string_lossy().to_string())
+        pick_open: Some(Box::new(|| with_system_cursor(|| file_dialog(&Pick::Open).pick_file().map(|p| p.to_string_lossy().to_string())))),
+        pick_image: Some(Box::new(|| file_dialog(&Pick::Image).pick_file().map(|p| p.to_string_lossy().to_string()))),
+        pick_plot_style_open: Some(Box::new(|| file_dialog(&Pick::PlotStyleOpen).pick_file().map(|p| p.to_string_lossy().to_string()))),
+        pick_plot_style_save: Some(Box::new(|name: &str| {
+            file_dialog(&Pick::PlotStyleSave(name.into())).save_file().map(|p| p.to_string_lossy().to_string())
         })),
         pick_save: Some(Box::new(|name: &str| {
-            filters_for_save(name)
-                .iter()
-                .fold(rfd::FileDialog::new().set_file_name(name), |d, (label, ext)| d.add_filter(i18n::t(label), &[*ext]))
-                .save_file()
-                .map(|p| p.to_string_lossy().to_string())
+            with_system_cursor(|| file_dialog(&Pick::Save(name.into())).save_file().map(|p| p.to_string_lossy().to_string()))
         })),
+        // macOS shows the dialogs as sheets (`sheet::start_pick`), set once the window exists.
+        start_pick: None,
         // APPLOAD: AutoLISP routines only, starting where the last one was loaded from.
         pick_lisp: Some(Box::new(|dir: &str| {
-            let dialog = rfd::FileDialog::new().add_filter(i18n::t("AutoLISP (LSP)"), &["lsp"]).add_filter(i18n::t("All files"), &["*"]);
-            let dialog = if dir.is_empty() { dialog } else { dialog.set_directory(dir) };
-            dialog.pick_file().map(|p| p.to_string_lossy().to_string())
+            with_system_cursor(|| file_dialog(&Pick::Lisp(dir.into())).pick_file().map(|p| p.to_string_lossy().to_string()))
         })),
         no_file_system: false,
+        pick_pgp: Some(Box::new(|dir: Option<&str>| {
+            with_system_cursor(|| file_dialog(&Pick::Pgp(dir.unwrap_or_default().into())).pick_file().map(|p| p.to_string_lossy().to_string()))
+        })),
+        pick_pdf: Some(Box::new(|| file_dialog(&Pick::Pdf).pick_file().map(|p| p.to_string_lossy().to_string()))),
     }
+}
+
+/// The file types `pick` offers: (label, extensions). Shared by the blocking dialogs and the
+/// macOS sheets.
+fn filters(pick: &Pick) -> Vec<(&'static str, Vec<&'static str>)> {
+    match pick {
+        Pick::Image => vec![
+            (i18n::t("Raster images (PNG, JPEG, BMP, TIFF)"), vec!["png", "jpg", "jpeg", "bmp", "tif", "tiff"]),
+            (i18n::t("All files"), vec!["*"]),
+        ],
+        Pick::Open => vec![
+            (i18n::t("Drawings (DWG, DXF)"), vec!["dwg", "dxf", "dwt"]),
+            (i18n::t("SVG drawings (SVG, SVGZ)"), vec!["svg", "svgz"]),
+            (i18n::t("All files"), vec!["*"]),
+        ],
+        Pick::Save(name) => filters_for_save(name).iter().map(|(label, ext)| (i18n::t(label), vec![*ext])).collect(),
+        Pick::PlotStyleOpen | Pick::PlotStyleSave(_) => {
+            vec![(i18n::t("CADCraft plot styles (JSON)"), vec!["json"]), (i18n::t("All files"), vec!["*"])]
+        }
+        Pick::Lisp(_) => vec![(i18n::t("AutoLISP (LSP)"), vec!["lsp"]), (i18n::t("All files"), vec!["*"])],
+        Pick::Pgp(_) => vec![(i18n::t("Alias files (PGP)"), vec!["pgp"])],
+        Pick::Pdf => vec![(i18n::t("PDF files"), vec!["pdf"]), (i18n::t("All files"), vec!["*"])],
+    }
+}
+
+/// The blocking dialog for `pick` (Windows, Linux, FreeBSD).
+fn file_dialog(pick: &Pick) -> rfd::FileDialog {
+    let dialog = filters(pick).iter().fold(rfd::FileDialog::new(), |d, (label, exts)| d.add_filter(*label, exts));
+    match pick {
+        Pick::Save(name) => {
+            // A name that carries its folder (the quantities file) opens the dialog there.
+            let (dir, file) = split_save_name(name);
+            let dialog = if dir.is_empty() { dialog } else { dialog.set_directory(dir) };
+            dialog.set_file_name(file)
+        }
+        Pick::PlotStyleSave(name) => dialog.set_file_name(name),
+        Pick::Lisp(dir) | Pick::Pgp(dir) if !dir.is_empty() => dialog.set_directory(dir),
+        _ => dialog,
+    }
+}
+
+/// The folder and the file name of a suggested Save name: the folder is empty for a bare name.
+fn split_save_name(name: &str) -> (String, String) {
+    let path = std::path::Path::new(name);
+    let dir = path.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+    let file = path.file_name().map_or_else(|| name.to_string(), |f| f.to_string_lossy().to_string());
+    (dir, file)
 }
 
 /// File types for the Save dialog, the suggested name's type first: Windows adds the first
 /// filter's extension, and macOS accepts only listed extensions, replacing any other with the
 /// first one. DWG must be listed for a `.dwg` name to survive, and a drawing opened from DWG
 /// then defaults to DWG; other names keep DXF first.
-fn filters_for_save(name: &str) -> [(&'static str, &'static str); 6] {
-    let mut filters =
-        [("Drawing (DXF)", "dxf"), ("Drawing (DWG)", "dwg"), ("Drawing Template (DWT)", "dwt"), ("SVG", "svg"), ("PNG", "png"), ("PDF", "pdf")];
+fn filters_for_save(name: &str) -> [(&'static str, &'static str); 8] {
+    let mut filters = [
+        ("Drawing (DXF)", "dxf"),
+        ("Drawing (DWG)", "dwg"),
+        ("Drawing Template (DWT)", "dwt"),
+        ("SVG", "svg"),
+        ("PNG", "png"),
+        ("PDF", "pdf"),
+        ("Excel workbook (XLSX)", "xlsx"),
+        ("CSV table (CSV)", "csv"),
+    ];
     let lower = name.to_ascii_lowercase();
     filters.sort_by_key(|(_, ext)| !lower.ends_with(&format!(".{ext}")));
     filters
 }
 
+/// Whether eframe's storage file (`app.ron`, a map of keys to strings) holds a saved main window
+/// state. An unreadable or malformed file counts as none, as it does for eframe.
+fn saved_window(app_ron: &str) -> bool {
+    ron::from_str::<std::collections::HashMap<String, String>>(app_ron).is_ok_and(|kv| kv.contains_key(WINDOW_KEY))
+}
+
+/// The window state from the last session is saved and will be restored (#2595). A saved size
+/// below the minimum (seen on Windows: 64×64 points, which eframe restores un-maximized and
+/// unusable) is dropped first, so the window opens at its default size. `portable_file`: the
+/// portable copy's settings file, read instead of the user profile's.
+fn restores_window(portable_file: Option<&std::path::Path>) -> bool {
+    let Some(path) = portable_file.map(std::path::PathBuf::from).or_else(|| eframe::storage_dir(APP_ID).map(|dir| dir.join("app.ron"))) else {
+        return false;
+    };
+    let Ok(mut ron) = std::fs::read_to_string(&path) else { return false };
+    // Through a temporary file: a failed write (a full disk) keeps the other saved settings.
+    if let Some(fixed) = without_tiny_window(&ron)
+        && cadcraft_engine::atomic_write::write_atomic(&path, fixed.as_bytes()).is_ok()
+    {
+        ron = fixed;
+    }
+    saved_window(&ron)
+}
+
+/// `app_ron` without its window entry when that entry's inner size is below `MIN_INNER_SIZE`;
+/// `None` when there is nothing to drop (no entry, a usable size, or an unreadable file).
+fn without_tiny_window(app_ron: &str) -> Option<String> {
+    let mut kv = ron::from_str::<std::collections::BTreeMap<String, String>>(app_ron).ok()?;
+    let w = kv.get(WINDOW_KEY)?;
+    let size = &w[w.find("inner_size_points:")?..];
+    let num = |k: &str| size[size.find(k)? + k.len()..].split([',', ')']).next()?.trim().parse::<f32>().ok();
+    let (x, y) = (num("x:")?, num("y:")?);
+    if x >= MIN_INNER_SIZE[0] && y >= MIN_INNER_SIZE[1] {
+        return None;
+    }
+    kv.remove(WINDOW_KEY);
+    ron::ser::to_string_pretty(&kv, ron::ser::PrettyConfig::default()).ok()
+}
+
+/// The smallest main window, in points.
+const MIN_INNER_SIZE: [f32; 2] = [900.0, 560.0];
+
+/// The main window: its size, title bar, placement and rendering needs. `restoring`: a window state
+/// saved by the last session is restored instead of opening centred. `stencil`: the stencil bits of
+/// its render pass ([`stencil_bits`]).
+fn window_options(restoring: bool, stencil: u8) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("CADCraft")
+            .with_inner_size([1600.0, 1000.0])
+            .with_min_inner_size(MIN_INNER_SIZE)
+            .with_drag_and_drop(true)
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_app_id(APP_ID),
+        // The size, position and maximized state are kept between sessions (#2595); eframe keeps a
+        // restored window on the monitors that are connected now.
+        persist_window: true,
+        // The first launch opens centred on its screen, not cascaded from the top-left corner
+        // (#1129); later launches go back where the window was (eframe would centre over that).
+        // Wayland compositors place windows themselves.
+        centered: !restoring,
+        // CADCraft installs its own capped font chain (`theme::install_fonts`); never run
+        // system-font discovery as a hidden fallback.
+        system_font_fallback: false,
+        // A stencil buffer clips the contents of clipped layout viewports on the GPU.
+        stencil_buffer: stencil,
+        ..Default::default()
+    }
+}
+
 const APP_ID: &str = "ai.storyteller.cadcraft";
+
+/// The key eframe saves the main window state under in its storage.
+const WINDOW_KEY: &str = "window";
 
 /// Stencil bits of the window's render pass (see `NativeOptions::stencil_buffer`).
 const STENCIL_BITS: u8 = 8;
+
+/// The stencil bits of the window's render pass: none when `CADCRAFT_STENCIL` is off. Some old
+/// drivers (Mesa on Intel HD 4000, old Intel drivers on Windows) accept a stencil pass without an
+/// error and then present a black window, so only an explicit opt-out drops it. Without a stencil
+/// buffer, clipped layout viewports draw unclipped.
+fn stencil_bits(stencil: Switch) -> u8 {
+    if stencil == Switch::Off { 0 } else { STENCIL_BITS }
+}
 
 #[cfg(target_os = "macos")]
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/cadcraft-macos-512.png");
@@ -214,11 +446,16 @@ fn version_string() -> String {
 
 /// Parse CLI options (`--control`, `--sample`, files, `--version`), install logging and I/O hooks, build the services and app, and run eframe.
 fn main() -> eframe::Result {
+    // A copy of this program started to read or write a DWG file does only that.
+    if let Some(code) = cadcraft_io::dwg_worker::serve_if_asked() {
+        std::process::exit(code);
+    }
+    cadcraft_io::dwg_worker::use_own_worker();
     // First, so every start-up record is captured; see `logging`.
     let logger = logging::install();
     // The update helper relaunches this binary after a self-update; it runs and exits here.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(done) = craft_update::self_update::finish(&craft_update::suite::CADCRAFT, &std::env::args_os().skip(1).collect::<Vec<_>>()) {
+    if let Some(done) = craft_update::self_update::finish(&cadcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>()) {
         if let Err(e) = done {
             eprintln!("CADCraft update helper failed: {e}");
             std::process::exit(1);
@@ -231,6 +468,10 @@ fn main() -> eframe::Result {
     let launch = launch_args::parse(launch_args::command(), std::env::args_os().skip(1)).unwrap_or_else(|e| e.exit());
     let vars = env::Env::read();
     let (control_port, sample, files) = (launch.control, launch.sample, launch.files);
+    let collab = match (launch.collab_url, launch.collab_token, launch.collab_doc) {
+        (Some(url), Some(token), Some(doc)) => Some((url, token, doc)),
+        _ => None,
+    };
     // The log file lives under the settings directory; opened after the arguments, so `--version`
     // leaves no file behind. Records logged until now are written to it first.
     if let Some(logger) = logger {
@@ -243,8 +484,19 @@ fn main() -> eframe::Result {
             }
         }
     }
+    // A launch that only names files hands them to the CADCraft already running and exits.
+    let handed = single_instance::absolute(&files);
+    let may_hand_off = handed.is_some() && !launch.new_window && !files.is_empty() && control_port.is_none() && !sample;
+    let instance = match single_instance::claim(handed.as_deref().unwrap_or_default(), may_hand_off) {
+        single_instance::Claim::HandedOff => return Ok(()),
+        single_instance::Claim::Primary(server) => Some(server),
+        single_instance::Claim::Alone => None,
+    };
     install_io();
     cadcraft_engine::settings_dir::set(vars.config_dir.clone());
+    if let Some(dir) = &vars.config_dir {
+        cadcraft_ui_egui::fault::install_report_hook(dir.join(cadcraft_ui_egui::fault::REPORT_DIR));
+    }
     if let Some(name) = &vars.font_alt {
         cadcraft_engine::fonts::ttf::set_font_alt(name);
     }
@@ -252,26 +504,18 @@ fn main() -> eframe::Result {
         cadcraft_engine::fonts::ttf::set_fallback_fonts(list);
     }
     let surface = cadcraft_ui_egui::gpu::surface_config(vars.vsync, cfg!(all(unix, not(target_os = "macos"))));
+    // The window's render pass and the canvas's pipelines must agree on it; a mismatch is a wgpu
+    // validation error.
+    let stencil = stencil_bits(vars.stencil);
+    if stencil == 0 {
+        log::warn!("CADCRAFT_STENCIL is off: the window has no stencil buffer; clipped layout viewports draw unclipped");
+    }
     let mut options = eframe::NativeOptions {
         // The crosshair is drawn by the app: present without a queue on Linux/BSD, where X11
         // swapchains hold two frames back under vsync (`CADCRAFT_VSYNC=1` restores vsync).
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration::default().with_surface_config(surface),
-        viewport: egui::ViewportBuilder::default()
-            .with_title("CADCraft")
-            .with_inner_size([1600.0, 1000.0])
-            .with_min_inner_size([900.0, 560.0])
-            .with_drag_and_drop(true)
-            .with_fullsize_content_view(true)
-            .with_titlebar_shown(false)
-            .with_title_shown(false)
-            .with_app_id(APP_ID),
-        persist_window: false,
-        // CADCraft installs its own capped font chain (`theme::install_fonts`); never run
-        // system-font discovery as a hidden fallback.
-        system_font_fallback: false,
-        // A stencil buffer clips the contents of clipped layout viewports on the GPU.
-        stencil_buffer: STENCIL_BITS,
-        ..Default::default()
+        persistence_path: vars.portable_storage_file.clone(),
+        ..window_options(restores_window(vars.portable_storage_file.as_deref()), stencil)
     };
     if let Some(icon) = app_icon() {
         options.viewport = options.viewport.with_icon(icon);
@@ -300,16 +544,51 @@ fn main() -> eframe::Result {
             b.with_x11();
         }));
     }
-    eframe::run_native(
+    // macOS: Quit CADCraft (Cmd+Q), the Dock's Quit and logout end the app through AppKit's
+    // terminate, which would skip the unsaved-changes prompt (#2157). winit turns each into a
+    // close request for the window instead, so it asks first, as the close button does.
+    #[cfg(target_os = "macos")]
+    {
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            b.with_close_requested_on_terminate(true);
+        }));
+    }
+    let result = eframe::run_native(
         "CADCraft",
         options,
         Box::new(move |cc| {
             let mut app = CadApp::new(Session::empty(), services());
+            if let Some((url, token, doc)) = collab.clone() {
+                // A shared session's drawing comes from the server; a local empty drawing gives the
+                // change sets somewhere to land until the first snapshot arrives.
+                if app.session.doc().is_err() {
+                    app.session.new_drawing(false);
+                }
+                match cadcraft_ui_egui::collab::Collab::connect(&url, &token, &doc) {
+                    Ok(collab) => {
+                        app = app.with_collab(collab);
+                    }
+                    Err(error) => {
+                        eprintln!("collab: {error}");
+                        app.set_status(format!("collab: {error}"));
+                    }
+                }
+            }
+            // File dialogs are sheets on macOS: a modal loop inside the event handler crashes the
+            // app when the dialog is resized (#1527).
+            #[cfg(target_os = "macos")]
+            if let Some(window) = cc.winit_window().cloned() {
+                app.services.start_pick = Some(sheet::start_pick(window, cc.egui_ctx.clone()));
+            }
             let (workspace, restored, workspace_error) = workspace::Workspace::load(vars.config_dir.as_deref());
             if let Some(ui) = restored {
                 app.ui = ui;
             }
             app.set_system_cursor_default(vars.system_cursor == Switch::On);
+            // macOS: CADCRAFT_NO_NATIVE_MENU=1 keeps the menus inside the window.
+            #[cfg(target_os = "macos")]
+            app.set_native_menus(vars.no_native_menu != Switch::On);
             if let Some(error) = &workspace_error {
                 eprintln!("CADCraft workspace: {error}");
                 app.set_status(error);
@@ -342,7 +621,7 @@ fn main() -> eframe::Result {
                 app.frame_cap = Some(cadcraft_ui_egui::gpu::FrameCap::new(240));
             }
             if let Some(rs) = &cc.wgpu_render_state {
-                app.set_wgpu(rs, eframe::egui_wgpu::depth_format_from_bits(0, STENCIL_BITS));
+                app.set_wgpu(rs, eframe::egui_wgpu::depth_format_from_bits(0, stencil));
             }
             if let Some(port) = control_port {
                 let rx = control_server::start(port, cc.egui_ctx.clone());
@@ -354,10 +633,10 @@ fn main() -> eframe::Result {
             for f in &files {
                 app.open_path(f);
             }
-            if app.session.docs.is_empty() {
-                // In the units the profile asks for (MEASUREINIT, restored above).
-                let metric = app.session.settings.measureinit;
-                app.session.new_drawing(metric);
+            app.ensure_startup_drawing();
+            if let Some(server) = &instance {
+                let ctx = cc.egui_ctx.clone();
+                server.set_wake(move || ctx.request_repaint());
             }
             let ctx = cc.egui_ctx.clone();
             let desktop_theme = desktop_theme::DesktopTheme::start(move || ctx.request_repaint());
@@ -370,6 +649,8 @@ fn main() -> eframe::Result {
                 spacemouse: spacemouse::SpaceMouse::start(cc.egui_ctx.clone()),
                 workspace,
                 workspace_error,
+                ui_since_logic: true,
+                single_instance: instance,
                 #[cfg(target_os = "macos")]
                 native_menu: None,
                 #[cfg(target_os = "macos")]
@@ -378,12 +659,34 @@ fn main() -> eframe::Result {
                 movable: None,
             }))
         }),
-    )
+    );
+    // Say why instead of exiting silently (`start_failure`).
+    if let Err(e) = &result {
+        start_failure::report(e);
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{filters_for_save, follow_desktop};
+    use super::{
+        STENCIL_BITS, filters_for_save, follow_desktop, saved_window, stencil_bits, system_cursor_must_show, window_options, without_tiny_window,
+    };
+
+    /// A hidden window only gets `App::logic`, so `logic` itself must show a cursor hidden over the drawing area.
+    #[test]
+    fn a_hidden_or_unfocused_window_shows_the_system_cursor() {
+        let shown = egui::ViewportInfo { minimized: Some(false), occluded: Some(false), ..Default::default() };
+        assert!(!system_cursor_must_show(&shown, true, true), "a shown, focused window keeps the canvas's choice");
+        let minimized = egui::ViewportInfo { minimized: Some(true), ..shown.clone() };
+        assert!(system_cursor_must_show(&minimized, true, true));
+        let occluded = egui::ViewportInfo { occluded: Some(true), ..shown.clone() };
+        assert!(system_cursor_must_show(&occluded, true, true));
+        assert!(system_cursor_must_show(&shown, false, true), "focus lost");
+        assert!(system_cursor_must_show(&shown, true, false), "the last logic tick never reached App::ui");
+        let unknown = egui::ViewportInfo::default();
+        assert!(!system_cursor_must_show(&unknown, true, true), "no visibility report: the ui keeps running");
+    }
 
     #[test]
     fn save_dialog_offers_dwg_with_the_drawing_format_first() {
@@ -399,6 +702,71 @@ mod tests {
             let exts: Vec<_> = filters_for_save(name).iter().map(|(_, e)| *e).collect();
             assert!(exts.contains(&"dwg") && exts.contains(&"dxf"), "{name}");
         }
+    }
+
+    /// #1129: the first launch opens centred, not cascaded from the top-left corner.
+    #[test]
+    fn the_first_launch_opens_centred() {
+        let o = window_options(false, STENCIL_BITS);
+        assert!(o.centered, "centred on launch");
+        assert!(o.persist_window, "the window state is saved for the next launch");
+    }
+
+    /// #2595: a saved window state (size, position, maximized) is restored, not centred over.
+    #[test]
+    fn a_saved_window_reopens_where_it_was() {
+        let o = window_options(true, STENCIL_BITS);
+        assert!(!o.centered, "centring would move a restored window");
+        assert!(o.persist_window);
+    }
+
+    /// `CADCRAFT_STENCIL=0` (also `no`, `false`, any case) opens the window without a stencil
+    /// buffer; unset, blank, `1` or anything else keeps it.
+    #[test]
+    fn the_stencil_buffer_is_dropped_only_when_asked() {
+        let bits = |value: Option<&str>| {
+            let vars = crate::env::Env::from_vars(|k| (k == "CADCRAFT_STENCIL").then_some(value).flatten().map(Into::into));
+            stencil_bits(vars.stencil)
+        };
+        for off in ["0", "no", "NO", "false", "False", " 0 "] {
+            assert_eq!(bits(Some(off)), 0, "{off:?}");
+        }
+        for on in [None, Some(""), Some("1"), Some("yes"), Some("8"), Some("maybe")] {
+            assert_eq!(bits(on), STENCIL_BITS, "{on:?}");
+        }
+    }
+
+    /// The window's render pass carries the chosen stencil bits, and the canvas gets the same.
+    #[test]
+    fn the_window_carries_the_chosen_stencil_bits() {
+        for bits in [0, STENCIL_BITS] {
+            assert_eq!(window_options(false, bits).stencil_buffer, bits);
+            assert_eq!(window_options(true, bits).stencil_buffer, bits);
+        }
+        let format = |bits| eframe::egui_wgpu::depth_format_from_bits(0, bits);
+        assert_eq!(format(0), None, "no stencil: the canvas builds no clip pipelines");
+        assert!(format(STENCIL_BITS).is_some_and(|f| f.has_stencil_aspect()));
+    }
+
+    /// Only a readable `app.ron` with a window entry counts as a saved window state.
+    #[test]
+    fn a_saved_window_is_read_from_app_ron() {
+        assert!(saved_window(r#"{"cadcraft.prefs": "{}", "window": "(maximized: true)"}"#));
+        assert!(!saved_window(r#"{"cadcraft.prefs": "{\"window\":1}"}"#), "a value mentioning it is not the key");
+        assert!(!saved_window(""));
+        assert!(!saved_window("{\"window\": "), "truncated");
+        assert!(!saved_window("not ron at all"));
+    }
+
+    /// A saved 64×64 window (below the minimum) is dropped; a usable one is kept.
+    #[test]
+    fn a_tiny_saved_window_is_dropped() {
+        let tiny = r#"{"window": "(normal_geometry:(outer_position_pixels:Some((x:0.0,y:0.0)),scale_factor:1.25,inner_size_points:(x:64.0,y:64.0)),fullscreen:false,maximized:true)", "cadcraft.prefs": "{}"}"#;
+        let fixed = without_tiny_window(tiny).expect("dropped");
+        assert!(!saved_window(&fixed) && fixed.contains("cadcraft.prefs"));
+        let ok = tiny.replace("x:64.0,y:64.0)),", "x:1600.0,y:1000.0)),");
+        assert_eq!(without_tiny_window(&ok), None);
+        assert_eq!(without_tiny_window("not ron"), None);
     }
 
     /// View ▸ Theme ▸ System on Linux: winit reports no theme, so the desktop's answer stands in;

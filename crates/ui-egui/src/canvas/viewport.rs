@@ -1,5 +1,5 @@
-use super::draw::draw_list;
-use super::{Bounds2, CadApp, DisplayList, Handle, Kind, Rect, Rgb, Vec2, Xf};
+use super::draw::{draw_groups_with_pages, draw_list_with_pages};
+use super::{Bounds2, CadApp, DisplayList, Handle, Kind, Mat3, Rect, Rgb, Shape, Vec2, Xf};
 
 /// The active MSPACE viewport when its contents are drawn apart from the layout's list (see
 /// [`VpContent`]), with its clip outline when it is clipped. A clipped viewport is clipped with
@@ -29,18 +29,20 @@ const VP_SETTLE_MS: f64 = 150.0;
 /// the view it was built for, when the view leaves the area, and once a zoom comes to rest.
 #[derive(Default)]
 pub(super) struct VpContent {
-    list: DisplayList,
+    pub(super) list: DisplayList,
     /// What the list was built from: drawing, revision, document, viewport, tessellation band
     /// and lineweight display.
     pub(super) key: Option<(u64, u64, usize, Handle, i32, bool, bool)>,
     /// The viewport's view (centre, height) the list was built for, and the paper area it covers.
     view: (Vec2, f64),
+    /// The view twist it was built for: [`vp_motion`] moves and scales a list, it can't turn it.
+    twist: f64,
     area: Bounds2,
     /// The view on the previous frame and when it last changed (ms).
     last_view: (Vec2, f64),
     moved_at: f64,
     /// Scale and offset drawing the list at the viewport's current view (see [`vp_motion`]).
-    motion: Option<(f64, Vec2)>,
+    pub(super) motion: Option<(f64, Vec2)>,
     /// Bumped on each rebuild.
     pub(super) builds: u64,
     mesh_key: Option<u64>,
@@ -53,6 +55,11 @@ pub(super) struct VpContent {
 }
 
 impl VpContent {
+    /// The contents are built and left block contents out ([`cadcraft_render::MAX_BLOCK_EXPANSION`]).
+    pub(super) fn truncated(&self) -> bool {
+        self.key.is_some() && self.list.truncated
+    }
+
     /// Where the contents are on paper at the viewport's current view.
     pub(super) fn paper_bounds(&self) -> Option<Bounds2> {
         let (k, b) = self.motion?;
@@ -61,19 +68,19 @@ impl VpContent {
 }
 
 /// How a list built for view `built` (centre, height) of viewport `vp` maps to its current
-/// view, as `p = k·p0 + b` on paper. A model point m is at p0 = c + s0 (m − c0) in the list and
-/// belongs at p = c + s (m − vc), with c the viewport's centre and s, s0 paper units per model
-/// unit, so k = s / s0 and b = c (1 − k) + s (c0 − vc).
+/// view, as `p = k·p0 + b` on paper. A model point m is at p0 = c + s0 R(m − c0) in the list and
+/// belongs at p = c + s R(m − vc), with c the viewport's centre, R its view twist and s, s0 paper
+/// units per model unit, so k = s / s0 and b = c (1 − k) + s R(c0 − vc).
 fn vp_motion(vp: &cadcraft_doc::Viewport, built: (Vec2, f64)) -> Option<(f64, Vec2)> {
     let (s, k) = (vp.height / vp.view_height, built.1 / vp.view_height);
-    let b = vp.center.xy() * (1.0 - k) + (built.0 - vp.view_center) * s;
+    let b = vp.center.xy() * (1.0 - k) + (built.0 - vp.view_center).rotate(vp.view_twist()) * s;
     (k.is_finite() && k > 0.0 && b.is_finite()).then_some((k, b))
 }
 
 /// How to draw the active viewport's [`VpContent`] this frame.
 pub(super) struct VpFrame {
     /// Draws the list at the viewport's current view.
-    xf: Xf,
+    pub(super) xf: Xf,
     /// The viewport's rectangle (a clipped one's outline bounds) on screen.
     pub(super) on_screen: Rect,
     /// A clipped viewport's outline on paper, masked with the stencil buffer.
@@ -106,7 +113,7 @@ pub(super) fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Con
         c.last_view = view;
         c.moved_at = now;
     }
-    let rebuild = match vp_motion(&vp, c.view).filter(|_| c.key == Some(key)) {
+    let rebuild = match vp_motion(&vp, c.view).filter(|_| c.key == Some(key) && c.twist == vp.view_twist()) {
         Some((k, b)) => {
             // The viewport in the list's own coordinates.
             let visible = Bounds2::new((rect.min - b) / k, (rect.max - b) / k);
@@ -128,18 +135,22 @@ pub(super) fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Con
             tolerance: 2f64.powi(band) * 0.5,
             min_dash: 2f64.powi(band) * 2.0,
             text: true,
+            linetypes: true,
             fill: true,
+            patterns: true,
             lineweights: lwdisplay,
             view_height: st.paper_view().height,
             plot_style_table: None,
             view: Some(area),
             skip_viewport: None,
             transparency,
+            on_screen: true,
             cancel: None,
         };
         c.list = cadcraft_render::viewport_content(&st.doc, &st.space, h, area, &opts);
         c.key = Some(key);
         c.view = view;
+        c.twist = vp.view_twist();
         c.area = area;
         c.builds = c.builds.wrapping_add(1);
         app.canvas.build_ms = crate::now_ms() - t0;
@@ -148,7 +159,7 @@ pub(super) fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Con
     let (k, b) = vp_motion(&vp, c.view)?;
     c.motion = Some((k, b));
     // Paper p = k·p0 + b, so the list is drawn by the paper transform scaled by k about b.
-    let xf = Xf { rect: xf_paper.rect, center: (xf_paper.center - b) / k, scale: xf_paper.scale * k };
+    let xf = Xf { rect: xf_paper.rect, center: (xf_paper.center - b) / k, scale: xf_paper.scale * k, twist: xf_paper.twist };
     let on_screen = Rect::from_two_pos(xf_paper.to_screen(Vec2::new(rect.min.x, rect.max.y)), xf_paper.to_screen(Vec2::new(rect.max.x, rect.min.y)));
     Some(VpFrame { xf, on_screen, outline: clip.map(|p| p.polygon().to_vec()) })
 }
@@ -156,24 +167,40 @@ pub(super) fn ensure_vp_content(app: &mut CadApp, xf_paper: &Xf, ctx: &egui::Con
 /// Draw the active viewport's contents (see [`VpContent`]) as [`ensure_vp_content`] set out;
 /// `p` clips them to the viewport's rectangle, and a clipped viewport's outline is masked with
 /// the stencil buffer first.
-pub(super) fn draw_vp_content(c: &mut VpContent, gpu: bool, p: &egui::Painter, f: &VpFrame, xf_paper: &Xf, bg: Rgb, lwdisplay: bool) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_vp_content(
+    c: &mut VpContent,
+    gpu: bool,
+    p: &egui::Painter,
+    f: &VpFrame,
+    xf_paper: &Xf,
+    pages: Vec<(usize, Shape)>,
+    bg: Rgb,
+    lwdisplay: bool,
+) {
     let xf = &f.xf;
     if !gpu {
-        draw_list(p, xf, &c.list, bg, lwdisplay);
+        draw_list_with_pages(p, xf, &c.list, pages, bg, lwdisplay);
         return;
     }
+    // Images first, under the lines, as in `draw_list_gpu` (`p` clips them to the viewport's
+    // rectangle; a clipped viewport's outline masks the GPU geometry only).
+    super::images::draw(p, xf, &c.list);
     let mut stencil = crate::gpu::Stencil::Off;
     if let Some(outline) = &f.outline {
         draw_vp_mask(c, p, outline, xf_paper);
         stencil = crate::gpu::Stencil::Inside;
     }
-    let origin = crate::gpu::choose_origin(&c.list.bounds, xf.center, f64::from(xf.rect.height()) / xf.scale.max(1e-300));
-    let key = {
+    let mesh_hash = |o: Vec2| {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (c.builds, origin.x.to_bits(), origin.y.to_bits(), bg.0, bg.1, bg.2, lwdisplay).hash(&mut h);
+        (c.builds, o.x.to_bits(), o.y.to_bits(), bg.0, bg.1, bg.2, lwdisplay).hash(&mut h);
         h.finish()
     };
+    let view_height = f64::from(xf.rect.height()) / xf.scale.max(1e-300);
+    let reuse = c.mesh_key == Some(mesh_hash(c.mesh_origin)) && crate::gpu::origin_usable(c.mesh_origin, &c.list.bounds, xf.center, view_height);
+    let origin = if reuse { c.mesh_origin } else { crate::gpu::choose_origin(&c.list.bounds, xf.center, view_height) };
+    let key = mesh_hash(origin);
     if c.mesh_key != Some(key) {
         let mesh = crate::gpu::build_mesh(&c.list, origin, bg, lwdisplay);
         if let Ok(mut slot) = c.mesh_slot.lock() {
@@ -183,20 +210,24 @@ pub(super) fn draw_vp_content(c: &mut VpContent, gpu: bool, p: &egui::Painter, f
         c.mesh_origin = origin;
     }
     let center = xf.rect.center();
-    p.add(egui_wgpu::Callback::new_paint_callback(
-        xf.rect,
-        crate::gpu::CanvasCallback {
-            key,
-            slot: c.mesh_slot.clone(),
-            offset: [(c.mesh_origin.x - xf.center.x) as f32, (c.mesh_origin.y - xf.center.y) as f32],
-            scale: xf.scale as f32,
-            center: [center.x, center.y],
-            layer: crate::gpu::LAYER_VIEWPORT,
-            xform: crate::gpu::IDENTITY_XFORM,
-            dash: 0.0,
-            stencil,
-        },
-    ));
+    let draw = |groups: std::ops::Range<usize>| {
+        p.add(egui_wgpu::Callback::new_paint_callback(
+            xf.rect,
+            crate::gpu::CanvasCallback {
+                key,
+                slot: c.mesh_slot.clone(),
+                offset: [(c.mesh_origin.x - xf.center.x) as f32, (c.mesh_origin.y - xf.center.y) as f32],
+                scale: xf.scale as f32,
+                center: [center.x, center.y],
+                layer: crate::gpu::LAYER_VIEWPORT,
+                xform: xf.gpu_xform(c.mesh_origin, Mat3::IDENTITY),
+                dash: 0.0,
+                stencil,
+                groups,
+            },
+        ));
+    };
+    draw_groups_with_pages(p, &c.list, pages, draw);
 }
 
 /// Mask a clipped viewport's `outline` (paper units) in the stencil buffer: a triangle fan from
@@ -247,9 +278,10 @@ fn draw_vp_mask(c: &mut VpContent, p: &egui::Painter, outline: &[Vec2], xf_paper
             scale: xf_paper.scale as f32,
             center: [center.x, center.y],
             layer: crate::gpu::LAYER_MASK,
-            xform: crate::gpu::IDENTITY_XFORM,
+            xform: xf_paper.gpu_xform(c.mask_origin, Mat3::IDENTITY),
             dash: 0.0,
             stencil: crate::gpu::Stencil::Mask,
+            groups: crate::gpu::ALL_GROUPS,
         },
     ));
 }
@@ -264,7 +296,9 @@ pub(super) fn viewport_highlight_tolerance(scale: f64) -> f64 {
 /// The selected or the hovered objects tessellated in model units for the active MSPACE
 /// viewport, whose contents can't be looked up by handle in the layout's lists. The selection and
 /// the hover are kept apart, so moving the cursor over objects doesn't tessellate the selection
-/// again; each is rebuilt only when the drawing, the objects or the zoom band change.
+/// again; each is rebuilt only when the drawing, the objects, the zoom band or the layers frozen
+/// in the viewport change. An object on one of those layers is not drawn in the viewport, so it
+/// is not highlighted there either.
 #[derive(Default)]
 pub(super) struct VpHighlight {
     key: Option<u64>,
@@ -279,11 +313,14 @@ impl VpHighlight {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (st.uid, st.revision, std::sync::Arc::as_ptr(&st.doc) as usize, tolerance.to_bits(), handles).hash(&mut h);
+            // Entering another viewport changes what is drawn without changing the drawing.
+            let frozen = st.viewport_frozen();
+            (st.uid, st.revision, std::sync::Arc::as_ptr(&st.doc) as usize, tolerance.to_bits(), handles, frozen, super::list::font_generation())
+                .hash(&mut h);
             h.finish()
         };
         if self.key != Some(key) {
-            let ents = handles.iter().filter_map(|h| st.doc.model.get(*h)).map(|e| e.as_ref());
+            let ents = handles.iter().filter_map(|h| st.doc.model.get(*h)).filter(|e| !st.hidden_in_viewport(e)).map(|e| e.as_ref());
             self.list = cadcraft_render::build_entities(&st.doc, ents, &cadcraft_render::Options { tolerance, ..Default::default() });
             self.key = Some(key);
             self.list_gen = self.list_gen.wrapping_add(1);

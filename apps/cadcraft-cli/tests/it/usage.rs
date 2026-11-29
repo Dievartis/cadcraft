@@ -122,14 +122,14 @@ fn subcommand_help_requests() {
                 "convert --help",
                 &["convert", "--help"],
                 0,
-                Line("Convert a drawing; OUT's extension picks the format (dxf, dwg, dwt, svg, png, pdf)"),
+                Line("Convert a drawing; OUT's extension picks the format (dxf, dwg, dwt, svg, png, pdf, ifc)"),
                 Empty,
             ),
             case(
                 "convert -h",
                 &["convert", "-h"],
                 0,
-                Line("Convert a drawing; OUT's extension picks the format (dxf, dwg, dwt, svg, png, pdf)"),
+                Line("Convert a drawing; OUT's extension picks the format (dxf, dwg, dwt, svg, png, pdf, ifc)"),
                 Empty,
             ),
             case(
@@ -824,6 +824,7 @@ fn non_unicode_arguments() {
 fn non_unicode_output_names() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+    cadcraft_io::dwg_worker::allow_in_process();
     let s = Scratch::new("nonunicode-out");
     let latin1 = |ext: &str| {
         let mut n = b"caf\xe9.".to_vec();

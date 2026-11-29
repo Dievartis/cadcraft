@@ -100,6 +100,71 @@ fn hatch_pattern_and_solid() {
 }
 
 #[test]
+fn fillmode_0_draws_a_solid_or_gradient_hatch_as_its_boundary() {
+    // FILLMODE 0 turns fills off, for hatches as for SOLIDs and wide polylines (#3116).
+    let sq = vec![
+        PolyVertex::new(Vec2::new(0.0, 0.0)),
+        PolyVertex::new(Vec2::new(4.0, 0.0)),
+        PolyVertex::new(Vec2::new(4.0, 4.0)),
+        PolyVertex::new(Vec2::new(0.0, 4.0)),
+    ];
+    let hole = vec![
+        PolyVertex::new(Vec2::new(1.0, 1.0)),
+        PolyVertex::new(Vec2::new(2.0, 1.0)),
+        PolyVertex::new(Vec2::new(2.0, 2.0)),
+        PolyVertex::new(Vec2::new(1.0, 2.0)),
+    ];
+    let solid = Hatch {
+        pattern: "SOLID".into(),
+        solid: true,
+        loops: vec![
+            HatchLoop { vertices: sq.clone(), outer: true, sources: Vec::new() },
+            HatchLoop { vertices: hole, outer: false, sources: Vec::new() },
+        ],
+        scale: 1.0,
+        angle: 0.0,
+        associative: false,
+        style: 0,
+        elevation: 0.0,
+        gradient: None,
+        origin: Vec2::ZERO,
+        background: None,
+        pattern_lines: Vec::new(),
+    };
+    let kinds = |h: &Hatch, fillmode: i64| {
+        let mut d = Drawing::new_imperial();
+        d.header.set_i64("FILLMODE", fillmode);
+        d.add(&Space::Model, Common::default(), EntityKind::Hatch(h.clone())).unwrap();
+        build(&d, &Space::Model, &Options::default()).prims.iter().map(|p| p.kind).collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&solid, 1), vec![Kind::Tris]);
+    // Off: no fill, one closed outline per loop, the island's too.
+    let off = kinds(&solid, 0);
+    assert!(!off.contains(&Kind::Tris), "{off:?}");
+    assert_eq!(off.len(), 2, "{off:?}");
+    let mut d = Drawing::new_imperial();
+    d.header.set_i64("FILLMODE", 0);
+    d.add(&Space::Model, Common::default(), EntityKind::Hatch(solid.clone())).unwrap();
+    let l = build(&d, &Space::Model, &Options::default());
+    for p in &l.prims {
+        let ring = &l.verts[p.start as usize..(p.start + p.len) as usize];
+        assert!(ring.len() == 5 && ring.first() == ring.last(), "{ring:?}");
+    }
+    // The outline is the edge of what the fill would cover. The "ignore" style (2) fills over
+    // the island, so only the outer loop is drawn.
+    let ignore = Hatch { style: 2, ..solid.clone() };
+    assert_eq!(kinds(&ignore, 1), vec![Kind::Tris]);
+    assert_eq!(kinds(&ignore, 0).len(), 1, "{:?}", kinds(&ignore, 0));
+    // A pattern hatch keeps its lines, and loses only its background colour.
+    let pattern = Hatch { pattern: "ANSI31".into(), solid: false, background: Some(Color::Index(5)), ..solid.clone() };
+    let on = kinds(&pattern, 1);
+    let off = kinds(&pattern, 0);
+    assert_eq!(on.iter().filter(|k| **k == Kind::Tris).count(), 1, "{on:?}");
+    assert!(!off.contains(&Kind::Tris), "{off:?}");
+    assert_eq!(off.len(), on.len() - 1);
+}
+
+#[test]
 fn raster_draws_pixels() {
     let d = sample();
     let l = build(&d, &Space::Model, &Options::default());
@@ -137,6 +202,10 @@ fn vp(center: Vec2, w: f64, h: f64, view_center: Vec2, view_height: f64, id: u32
         layer_colors: Vec::new(),
         clip: None,
         on: true,
+        ucs: None,
+        ucs_per_viewport: false,
+        extra: Vec::new(),
+        twist: 0.0,
     }
 }
 
@@ -370,6 +439,7 @@ fn lin_dim() -> cadcraft_doc::Dimension {
         overrides: Default::default(),
         assoc: Vec::new(),
         marks: Default::default(),
+        insertion_point: Vec3::ZERO,
     }
 }
 
@@ -511,6 +581,35 @@ fn scattered_dot_pattern_reads_solid_once_dots_fill_the_pixels() {
     assert!(!crate::hatch::reads_solid(&cadcraft_doc::Drawing::new_imperial(), &h, 0.125));
 }
 
+/// AR-CONC's stones are closed triangles wherever they repeat: away from the boundary every side's
+/// two ends meet the ends of the stone's other two sides. Its dots stand alone.
+#[test]
+fn ar_conc_stones_are_closed_triangles() {
+    let d = cadcraft_doc::Drawing::new_imperial();
+    let h = pattern_hatch("AR-CONC", 1.0, (0.0, 0.0, 60.0, 60.0));
+    let runs = crate::hatch::pattern_lines(&d, &h, &loops_of(&h), 0.0, None);
+    let inside = |p: Vec2| p.x > 2.0 && p.x < 58.0 && p.y > 2.0 && p.y < 58.0;
+    let sides: Vec<[Vec2; 2]> = runs
+        .iter()
+        .filter_map(|r| match r.as_slice() {
+            [a, b] if inside(*a) && inside(*b) => Some([*a, *b]),
+            _ => None,
+        })
+        .collect();
+    let dots = runs.iter().filter(|r| r.len() == 1).count();
+    // 56² in² is about 8 tiles of 20 stones and 70 dots.
+    assert!(sides.len() > 3 * 100, "{} sides", sides.len());
+    assert!(dots > 400, "{dots} dots");
+    // A stone's sides are under 1.4 (34 mm): those 4 from the boundary have both neighbours.
+    let deep = |p: &Vec2| p.x > 4.0 && p.x < 56.0 && p.y > 4.0 && p.y < 56.0;
+    for (i, s) in sides.iter().enumerate().filter(|(_, s)| s.iter().all(deep)) {
+        for end in s {
+            let meets = sides.iter().enumerate().filter(|(j, o)| *j != i && o.iter().any(|q| q.near(*end, 1e-4))).count();
+            assert_eq!(meets, 1, "side {i} {s:?}: the end {end:?} meets {meets} other sides");
+        }
+    }
+}
+
 /// Same polylines up to float noise: the view-limited path rotates into the family frame and back,
 /// so a start point can differ by ~1e-16 between platforms (#804). Structure must match exactly.
 fn assert_lines_close(a: &[Vec<Vec2>], b: &[Vec<Vec2>], what: &str) {
@@ -632,6 +731,7 @@ fn hatch_in_a_squashed_block_keeps_lines_that_show() {
         rows: 1,
         col_spacing: 0.0,
         row_spacing: 0.0,
+        clip: None,
     };
     d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
     // One pixel = 1 unit: 0.125 spacing × 100 along x is far more than a pixel.
@@ -676,6 +776,7 @@ fn insert_of(block: &str) -> EntityKind {
         rows: 1,
         col_spacing: 0.0,
         row_spacing: 0.0,
+        clip: None,
     })
 }
 
@@ -858,6 +959,30 @@ fn attributes_follow_the_reference_layer_and_have_no_definition() {
 }
 
 #[test]
+fn an_attribute_shown_by_itself_shows_under_a_hidden_definition() {
+    // Title blocks from other programs hide their attribute definitions as objects (group 60)
+    // and show the references' attributes; without visibility of its own an attribute hides with
+    // its definition (a dynamic block's visibility state), and its Invisible mode still hides it.
+    let hidden_def = Common { visible: false, ..Default::default() };
+    let with = |visible: Option<bool>, invisible: bool| {
+        let mut d = attributed(hidden_def.clone(), Common::default());
+        let h = d.model.iter().next().unwrap().handle;
+        d.modify_entity(h, |e| {
+            if let EntityKind::Insert(ins) = &mut e.kind {
+                ins.attribs[0].props.visible = visible;
+                ins.attribs[0].invisible = invisible;
+            }
+        })
+        .unwrap();
+        build(&d, &Space::Model, &with_transparency()).prims.len()
+    };
+    let line_only = with(None, false);
+    assert!(with(Some(true), false) > line_only, "the attribute is drawn");
+    assert_eq!(with(Some(true), true), line_only);
+    assert_eq!(with(Some(false), false), line_only);
+}
+
+#[test]
 fn mtext_exact_spacing_ignores_taller_lines() {
     // #711: a doubled middle line pushes the next baseline down with At least, not with Exactly.
     let mtext = |contents: &str, line_spacing: f64, line_spacing_exact: bool| cadcraft_doc::MText {
@@ -923,6 +1048,105 @@ fn cancelled_build_stops_early() {
     let drawing = cadcraft_doc::Drawing::new_imperial();
     assert!(!crate::hatch::pattern_lines_until(&drawing, &h, &loops, 0.0, None, None).is_empty());
     assert!(crate::hatch::pattern_lines_until(&drawing, &h, &loops, 0.0, None, set.as_deref()).is_empty());
+}
+
+// ---------- locked-layer fade ----------
+
+/// A line on locked layer "Locked" (own transparency `own`) and a line on layer 0.
+fn locked_lines(own: cadcraft_doc::Transparency) -> Drawing {
+    let mut d = Drawing::new_imperial();
+    d.layers.push(cadcraft_doc::Layer { name: "Locked".into(), locked: true, ..Default::default() });
+    let (c, k) = line_common(Common { layer: "Locked".into(), transparency: own, ..Default::default() });
+    d.add(&Space::Model, c, k).unwrap();
+    let (c, k) = line_common(Common::default());
+    d.add(&Space::Model, c, k).unwrap();
+    d
+}
+
+fn faded(l: &DisplayList) -> Vec<u8> {
+    l.prims.iter().map(|p| p.transparency).collect()
+}
+
+fn on_screen(o: Options) -> Options {
+    Options { on_screen: true, ..o }
+}
+
+#[test]
+fn objects_on_locked_layers_fade_on_screen() {
+    use cadcraft_doc::Transparency::{ByLayer, Percent};
+    let mut d = locked_lines(ByLayer);
+    // Default 50, whether transparency display is on or off; the unlocked line is unchanged.
+    for opts in [on_screen(Options::default()), on_screen(with_transparency())] {
+        let l = build(&d, &Space::Model, &opts);
+        assert_eq!(faded(&l), vec![50, 0]);
+        assert!(l.prims[0].alpha() < 255);
+        assert_eq!(l.prims[1].alpha(), 255);
+    }
+    // Builds without the on-screen flag (exports) and plots never fade.
+    for opts in [Options::default(), with_transparency()] {
+        assert_eq!(faded(&build(&d, &Space::Model, &opts)), vec![0, 0]);
+    }
+    assert_eq!(faded(&build_plot(&d, &Space::Model, &on_screen(Options::default()))), vec![0, 0]);
+    for (v, want) in [(0, 0), (-30, 0), (70, 70)] {
+        d.header.set_i64("LAYLOCKFADECTL", v);
+        assert_eq!(faded(&build(&d, &Space::Model, &on_screen(Options::default()))), vec![want, 0], "LAYLOCKFADECTL {v}");
+    }
+    // An object more transparent than the fade keeps its own transparency.
+    let d = locked_lines(Percent(80));
+    assert_eq!(faded(&build(&d, &Space::Model, &on_screen(with_transparency()))), vec![80, 0]);
+    assert_eq!(faded(&build(&d, &Space::Model, &on_screen(Options::default()))), vec![50, 0]);
+    assert_eq!(faded(&build(&d, &Space::Model, &with_transparency())), vec![80, 0]);
+}
+
+#[test]
+fn layer_zero_in_a_block_on_a_locked_layer_fades() {
+    let mut d = Drawing::new_imperial();
+    d.layers.push(cadcraft_doc::Layer { name: "Locked".into(), locked: true, ..Default::default() });
+    let mut blk = cadcraft_doc::Block::new("B");
+    let (c, k) = line_common(Common::default());
+    blk.entities.push(block_entity(1, c, k));
+    d.blocks.insert("B".into(), std::sync::Arc::new(blk));
+    d.add(&Space::Model, Common { layer: "Locked".into(), ..Default::default() }, insert_of("B")).unwrap();
+    assert_eq!(faded(&build(&d, &Space::Model, &on_screen(Options::default()))), vec![50]);
+    assert_eq!(faded(&build(&d, &Space::Model, &Options::default())), vec![0]);
+}
+#[test]
+fn byblock_child_on_an_unlocked_layer_does_not_inherit_the_fade() {
+    use cadcraft_doc::Transparency::{ByBlock, ByLayer, Percent};
+    // A ByBlock line on unlocked layer "Open" in a block inserted on locked layer "Locked".
+    let drawing = |insert_transparency| {
+        let mut d = Drawing::new_imperial();
+        d.layers.push(cadcraft_doc::Layer { name: "Locked".into(), locked: true, ..Default::default() });
+        d.layers.push(cadcraft_doc::Layer { name: "Open".into(), ..Default::default() });
+        let mut blk = cadcraft_doc::Block::new("B");
+        let (c, k) = line_common(Common { layer: "Open".into(), transparency: ByBlock, ..Default::default() });
+        blk.entities.push(block_entity(1, c, k));
+        d.blocks.insert("B".into(), std::sync::Arc::new(blk));
+        let common = Common { layer: "Locked".into(), transparency: insert_transparency, ..Default::default() };
+        d.add(&Space::Model, common, insert_of("B")).unwrap();
+        d
+    };
+    // The child takes the reference's own transparency, not its display fade.
+    assert_eq!(faded(&build(&drawing(ByLayer), &Space::Model, &on_screen(with_transparency()))), vec![0]);
+    assert_eq!(faded(&build(&drawing(Percent(20)), &Space::Model, &on_screen(with_transparency()))), vec![20]);
+}
+
+#[test]
+fn byblock_attribute_on_an_unlocked_layer_does_not_inherit_the_fade() {
+    use cadcraft_doc::Transparency::{ByBlock, Percent};
+    // A ByBlock attribute definition on unlocked layer "Open", in a reference on locked "Locked".
+    for (reference, want) in [(cadcraft_doc::Transparency::ByLayer, 0), (Percent(20), 20)] {
+        let mut d = attributed(
+            Common { layer: "Open".into(), transparency: ByBlock, ..Default::default() },
+            Common { layer: "Locked".into(), transparency: reference, ..Default::default() },
+        );
+        d.layers.push(cadcraft_doc::Layer { name: "Open".into(), ..Default::default() });
+        d.layer_mut("Locked").unwrap().locked = true;
+        let l = build(&d, &Space::Model, &on_screen(with_transparency()));
+        let (line, text) = l.prims.split_first().unwrap();
+        assert_eq!(line.transparency, 50, "the layer-0 line takes the locked reference layer's fade");
+        assert!(!text.is_empty() && text.iter().all(|p| p.transparency == want), "{:?}", faded(&l));
+    }
 }
 
 /// #1434: a closed polyline with a global width narrower than a pixel loses whole sides at
@@ -1121,4 +1345,190 @@ fn raster_hatch_pattern_matches_one_by_one() {
     for o in [RasterOptions::default(), RasterOptions { background: Rgb(255, 255, 255), ..Default::default() }] {
         assert!(render(&l, &view, &o).unwrap().data() == render_one_by_one(&l, &view, &o).data());
     }
+}
+
+/// An OLE2FRAME draws its frame, the rectangle from its two corner points (#2422), and nothing
+/// when a corner is missing.
+#[test]
+fn ole_frame_draws_its_outline() {
+    let tag = |code: i32, value: &str| cadcraft_doc::RawTag { code, value: value.into() };
+    let frame = |tags: Vec<cadcraft_doc::RawTag>| EntityKind::Unknown(cadcraft_doc::Unknown { dxf_type: "OLE2FRAME".into(), tags });
+    let mut d = Drawing::new_imperial();
+    d.add(&Space::Model, Common::default(), frame(vec![tag(10, "30"), tag(20, "-19"), tag(11, "35"), tag(21, "-22")])).unwrap();
+    d.add(&Space::Model, Common::default(), frame(vec![tag(10, "1"), tag(20, "2")])).unwrap();
+    let l = build(&d, &Space::Model, &Options { tolerance: 0.01, ..Default::default() });
+    assert_eq!(l.prims.len(), 1, "only the frame with both corners is drawn");
+    assert_eq!(l.prims[0].len, 5, "a closed rectangle: five points");
+}
+
+/// `Options::linetypes` off draws a dashed line, a dashed wide polyline and a linetype on a layer
+/// as the same whole line a Continuous one draws: what hit tests look at.
+#[test]
+fn without_linetypes_every_line_is_drawn_whole() {
+    let drawing = |lt: &str| {
+        let mut d = Drawing::new_imperial();
+        d.linetypes.extend(cadcraft_doc::library::standard_linetypes().into_iter().filter(|l| l.name == "DASHED"));
+        d.layer_mut("0").unwrap().linetype = lt.into();
+        let line = EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(30.0, 0.0, 0.0) });
+        d.add(&Space::Model, Common::default(), line).unwrap();
+        let vertices = [(0.0, 5.0), (30.0, 5.0)].map(|(x, y)| PolyVertex::new(Vec2::new(x, y))).to_vec();
+        let wide = cadcraft_doc::LwPolyline { vertices, closed: false, const_width: 0.2, elevation: 0.0, plinegen: false };
+        d.add(&Space::Model, Common::default(), EntityKind::LwPolyline(wide)).unwrap();
+        d
+    };
+    let whole = Options { linetypes: false, ..Options::default() };
+    let continuous = build(&drawing("Continuous"), &Space::Model, &Options::default());
+    let dashed = build(&drawing("DASHED"), &Space::Model, &whole);
+    assert_eq!(dashed.prims.len(), continuous.prims.len());
+    assert_eq!(dashed.verts, continuous.verts);
+    assert_eq!(dashed.tris, continuous.tris);
+    let drawn = build(&drawing("DASHED"), &Space::Model, &Options::default());
+    assert!(drawn.prims.len() > 2 * continuous.prims.len(), "drawn with its linetype: {} primitives", drawn.prims.len());
+}
+
+/// #2773: past the block budget a screen build leaves out the same objects at every build, the
+/// last ones in drawing order, as a one-thread build does. Built on all cores, the budget ran out
+/// in whichever chunks the threads reached first, so blocks came and went between rebuilds.
+#[test]
+fn past_the_block_budget_every_build_leaves_out_the_last_objects() {
+    // A block whose copy draws one line and costs 5002 budget units: the copy, that line, and
+    // 5000 lines on a frozen layer (charged, never drawn).
+    let mut d = Drawing::new_imperial();
+    d.ensure_layer("HIDDEN");
+    d.layer_mut("HIDDEN").unwrap().frozen = true;
+    let line = |y: f64| EntityKind::Line(cadcraft_doc::Line { a: Vec3::new(0.0, y, 0.0), b: Vec3::new(1.0, y, 0.0) });
+    let mut blk = cadcraft_doc::Block::new("HEAVY");
+    blk.entities.push(cadcraft_doc::Entity::new(cadcraft_doc::Handle(1), line(0.0)));
+    for i in 0..5000u64 {
+        let mut e = cadcraft_doc::Entity::new(cadcraft_doc::Handle(i + 2), line(1.0));
+        e.common.layer = "HIDDEN".into();
+        blk.entities.push(e);
+    }
+    d.blocks.insert("HEAVY".into(), std::sync::Arc::new(blk));
+    // 600 references, more than two chunks, so the screen build runs on all cores: 3,001,200 units.
+    for i in 0..600u32 {
+        let ins = cadcraft_doc::Insert {
+            block: "HEAVY".into(),
+            insert: Vec3::new(f64::from(i) * 2.0, 0.0, 0.0),
+            scale: Vec3::new(1.0, 1.0, 1.0),
+            rotation: 0.0,
+            attribs: vec![],
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        };
+        d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
+    }
+    // The budget runs out inside the 400th reference (399 × 5002 = 1,995,798; its copy and line
+    // still fit): the first 400 lines are drawn, in drawing order.
+    let first: Vec<cadcraft_doc::Handle> = d.model.iter().take(400).map(|e| e.handle).collect();
+    let handles = |l: &DisplayList| l.prims.iter().map(|p| p.handle).collect::<Vec<_>>();
+    let one_thread = build_entities(&d, d.model.iter().map(|e| e.as_ref()), &Options::default());
+    assert!(one_thread.truncated);
+    assert_eq!(handles(&one_thread), first);
+    for _ in 0..2 {
+        let all_cores = build(&d, &Space::Model, &Options::default());
+        assert!(all_cores.truncated, "the cut is still reported");
+        assert_eq!(handles(&all_cores), first, "the same objects as one thread, at every build");
+    }
+}
+
+/// A broken table whose parts, with their repeated labels, together hold more cells than a table may
+/// lay out is drawn as its outline, though the table's own cells are within the limit.
+#[test]
+fn broken_table_cells_count_across_its_parts() {
+    let d = Drawing::new_imperial();
+    let t = cadcraft_doc::Table {
+        col_widths: vec![1.0; 600],
+        row_heights: vec![1.0; 1000],
+        title: true,
+        header: true,
+        breaks: Some(cadcraft_doc::TableBreak { enabled: true, height: 3.0, ..Default::default() }),
+        ..Default::default()
+    };
+    assert!(t.parts().len() > 500 && 1000 * 600 <= crate::MAX_LAYOUT_CELLS);
+    let g = crate::table_geometry(&d, &t);
+    let parts = t.parts();
+    assert_eq!((g.lines.len(), g.texts.len(), g.fills.len()), (4 * parts.len(), 0, 0));
+    // Each part's box starts at its own origin.
+    let top = |i: usize| g.lines[4 * i].a;
+    assert!((0..parts.len()).all(|i| top(i) == parts[i].origin));
+}
+
+#[test]
+fn rotated_and_reversed_copies_of_a_curved_loop_fill_once() {
+    let ring = |rot: usize, rev: bool| {
+        let mut v: Vec<PolyVertex> = [(0.0, 0.0, 0.5), (4.0, 0.0, -0.25), (4.0, 3.0, 0.0), (0.0, 3.0, 0.1)]
+            .map(|(x, y, bulge)| PolyVertex { bulge, ..PolyVertex::new(Vec2::new(x, y)) })
+            .to_vec();
+        if rev {
+            // The same boundary wound the other way: bulges move to the other end of their edge and flip.
+            let b: Vec<f64> = v.iter().map(|q| q.bulge).collect();
+            v.reverse();
+            let n = v.len();
+            for (j, q) in v.iter_mut().enumerate() {
+                q.bulge = -b[(n - 1 - j + n - 1) % n];
+            }
+        }
+        v.rotate_left(rot);
+        HatchLoop { vertices: v, outer: true, sources: Vec::new() }
+    };
+    let mut h = pattern_hatch("SOLID", 1.0, (0.0, 0.0, 1.0, 1.0));
+    h.loops = vec![ring(0, false), ring(2, false), ring(1, true), ring(3, true)];
+    assert_eq!(loops_of(&h).len(), 1);
+    // A different boundary is kept.
+    h.loops.push(HatchLoop {
+        vertices: ring(0, false).vertices.into_iter().map(|q| PolyVertex { bulge: 0.0, ..q }).collect(),
+        outer: true,
+        sources: Vec::new(),
+    });
+    assert_eq!(loops_of(&h).len(), 2);
+}
+
+// ---------- point budget (#1922) ----------
+
+fn circle() -> EntityKind {
+    EntityKind::Circle(cadcraft_doc::Circle { center: Vec3::ZERO, radius: 100.0 })
+}
+
+/// A block of one circle referenced as 1,000 copies in place: every copy is cheap to the
+/// block-expansion budget but costs hundreds of points.
+fn arrayed_circles() -> Drawing {
+    let mut d = Drawing::new_imperial();
+    let mut blk = cadcraft_doc::Block::new("B");
+    blk.entities.push(block_entity(1, Common::default(), circle()));
+    d.blocks.insert("B".into(), std::sync::Arc::new(blk));
+    let EntityKind::Insert(mut ins) = insert_of("B") else { panic!("an insert") };
+    ins.cols = 1000;
+    d.add(&Space::Model, Common::default(), EntityKind::Insert(ins)).unwrap();
+    d
+}
+
+fn points(l: &DisplayList) -> usize {
+    l.verts.len() + l.tris.len()
+}
+
+#[test]
+fn block_copies_stop_at_the_point_budget_and_say_so() {
+    let d = arrayed_circles();
+    let full = build(&d, &Space::Model, &Options::default());
+    assert!(!full.truncated && points(&full) > 100_000, "{}", points(&full));
+    let l = crate::pipeline::build_space_within(&d, &Space::Model, &Options::default(), false, 10_000);
+    assert!(l.truncated);
+    assert!(points(&l) > 0 && points(&l) <= 10_000, "{}", points(&l));
+    assert!(l.prims.iter().all(|p| p.start as usize + p.len as usize <= l.verts.len()));
+}
+
+#[test]
+fn objects_built_on_all_cores_stop_at_the_point_budget_and_say_so() {
+    // Enough objects for the parallel build: the parts share one budget and report together.
+    let mut d = Drawing::new_imperial();
+    for _ in 0..600 {
+        d.add(&Space::Model, Common::default(), circle()).unwrap();
+    }
+    let l = crate::pipeline::build_space_within(&d, &Space::Model, &Options::default(), false, 10_000);
+    assert!(l.truncated);
+    assert!(points(&l) > 0 && points(&l) <= 10_000, "{}", points(&l));
 }

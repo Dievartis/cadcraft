@@ -5,6 +5,19 @@ use serde_json::{Value, json};
 use super::{GripMode, stretch_grip};
 use crate::Session;
 
+#[test]
+fn image_corner_and_edge_grips_resize() {
+    let image = cadcraft_doc::Image { size: Vec2::new(8.0, 4.0), ..Default::default() };
+    let original = EntityKind::Image(image);
+    assert_eq!(original.grips().len(), 9);
+    let EntityKind::Image(corner) = stretch_grip(&original, 2, Vec2::new(16.0, 8.0)).unwrap() else { panic!() };
+    assert_eq!(corner.u.x, 2.0);
+    assert_eq!(corner.v.y, 2.0);
+    let EntityKind::Image(edge) = stretch_grip(&original, 5, Vec2::new(12.0, 2.0)).unwrap() else { panic!() };
+    assert_eq!(edge.u.x, 1.5);
+    assert_eq!(edge.v.y, 1.0);
+}
+
 fn h(r: &Value) -> Handle {
     Handle::parse_hex(r["handle"].as_str().or_else(|| r["handles"][0].as_str()).unwrap()).unwrap()
 }
@@ -167,6 +180,21 @@ fn other_entity_grips() {
     let pt = h(&s.execute("point", &json!({"at": [1, 1]})).unwrap());
     s.grip_edit(pt, 0, v(2.0, 2.0), GripMode::Stretch).unwrap();
     assert!(matches!(kind(&s, pt), EntityKind::Point(p) if near(p.p.xy(), 2.0, 2.0)));
+}
+
+#[test]
+fn wipeout_grips_reject_the_closing_marker_and_hostile_input() {
+    let kind = EntityKind::Wipeout(cadcraft_doc::Wipeout { boundary: vec![v(0.0, 0.0), v(7.0, 1.0), v(3.0, 7.0), v(0.0, 0.0)] });
+    for (index, to) in [(3, v(2.0, 2.0)), (usize::MAX, v(2.0, 2.0)), (0, v(f64::NAN, 0.0)), (0, v(0.0, f64::INFINITY))] {
+        assert!(stretch_grip(&kind, index, to).is_none());
+    }
+    for boundary in [vec![], vec![v(0.0, 0.0)], vec![v(0.0, 0.0), v(0.0, 0.0)]] {
+        let kind = EntityKind::Wipeout(cadcraft_doc::Wipeout { boundary });
+        for index in [0, 1, usize::MAX] {
+            let result = stretch_grip(&kind, index, v(2.0, 2.0));
+            assert_eq!(result.is_some(), index < kind.grips().len());
+        }
+    }
 }
 
 #[test]

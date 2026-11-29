@@ -1,6 +1,6 @@
-use super::break_join::join;
+use super::break_join::{join, join_makes_circle};
 use super::explode::explode;
-use super::transform::{erase, transform_entities};
+use super::transform::{at_elevation, erase, scale_entities, transform_entities};
 use super::{
     Accept, EngineError, EntityKind, Handle, Input, Interactive, Mat3, Prompt, Result, SelOutcome, SelectPhase, Session, Step, Vec2, line, number,
 };
@@ -39,6 +39,8 @@ pub(super) struct SelectThen {
     ask_erase: bool,
     /// JOIN of a single arc or elliptical arc: the prompt asks for arcs to join to it, or cLose.
     join_source: Option<Handle>,
+    /// JOIN of arcs that make a circle: asking whether to.
+    ask_circle: bool,
 }
 
 impl SelectThen {
@@ -56,13 +58,14 @@ impl SelectThen {
             copy_mode: false,
             ask_erase: false,
             join_source: None,
+            ask_circle: false,
         }
     }
     fn apply(&mut self, s: &mut Session) -> Result<Step> {
         // Immediate operations once selection is done.
         match self.op {
             Op::Erase => {
-                let n = erase(s, &self.objs)?;
+                let n = erase(s, &self.objs, true)?;
                 let _ = n;
                 Ok(Step::Done)
             }
@@ -83,8 +86,17 @@ impl SelectThen {
         }
     }
 
-    /// JOIN the selected objects and report what they became.
+    /// JOIN the selected objects and report what they became. Arcs that make a circle ask first,
+    /// as AutoCAD 2024 does.
     fn join_now(&mut self, s: &mut Session) -> Result<Step> {
+        if join_makes_circle(s, &self.objs) {
+            self.ask_circle = true;
+            return Ok(Step::Continue);
+        }
+        self.join_apply(s)
+    }
+
+    fn join_apply(&mut self, s: &mut Session) -> Result<Step> {
         match join(s, &self.objs) {
             Ok(h) => {
                 // Objects outside the joined chain are kept, so count only the ones JOIN consumed
@@ -94,6 +106,9 @@ impl SelectThen {
                 let what = match h.and_then(|h| d.entity(h)).map(|e| &e.kind) {
                     Some(EntityKind::Spline(_)) => "spline",
                     Some(EntityKind::Ellipse(_)) => "ellipse",
+                    Some(EntityKind::Line(_)) => "line",
+                    Some(EntityKind::Arc(_)) => "arc",
+                    Some(EntityKind::Circle(_)) => "circle",
                     _ => "polyline",
                 };
                 s.echo(format!("{n} objects joined into 1 {what}"))
@@ -242,9 +257,15 @@ impl SelectThen {
         let f = require_length(Some(f))?;
         // The next SCALE offers this factor.
         s.last_used.scale_factor = f;
-        transform_entities(s, &self.objs, &Mat3::scale_about(base, f), self.copy_mode)?;
+        scale_entities(s, &self.objs, at_elevation(s, base), f, self.copy_mode)?;
         s.set_selection(Vec::new());
         Ok(Step::Done)
+    }
+
+    /// The second point of MIRROR's line: the cursor while it is picked, then the picked point,
+    /// so the mirrored copy stays on screen at "Erase source objects?" (#2667).
+    fn mirror_end(&self, cursor: Vec2) -> Option<Vec2> {
+        if self.ask_erase { self.pts.get(1).copied() } else { Some(cursor) }
     }
 }
 
@@ -293,6 +314,12 @@ impl Interactive for SelectThen {
     }
     fn begin(&mut self, s: &mut Session) -> Result<Step> {
         self.sel = SelectPhase::begin(s);
+        // Parameters or actions picked in the Block Editor are a selection for MOVE and ERASE.
+        if !self.sel.done && matches!(self.op, Op::Move | Op::Erase) && !s.picked_elements().is_empty() {
+            // Selected objects come along only where PICKFIRST lets a selection count.
+            self.sel.picked = if s.settings.pickfirst { s.selection() } else { Vec::new() };
+            self.sel.done = true;
+        }
         if self.sel.done {
             self.objs = self.sel.picked.clone();
             return self.apply(s);
@@ -305,6 +332,9 @@ impl Interactive for SelectThen {
         }
         if self.ask_erase {
             return Prompt::new("Erase source objects?", Accept::TEXT).kw(&["Yes", "No"]).default("No");
+        }
+        if self.ask_circle {
+            return Prompt::new("Combined arc segments form a circle.  Convert to circle?", crate::cmd::curves::KW).kw(&["Yes", "No"]).default("Yes");
         }
         if let Some(src) = self.join_source {
             let ellipse = s.doc().is_ok_and(|d| matches!(d.entity(src).map(|e| &e.kind), Some(EntityKind::Ellipse(_))));
@@ -358,6 +388,14 @@ impl Interactive for SelectThen {
                 }
             }
         }
+        // No leaves every arc as it is (AutoCAD 2024, measured).
+        if self.ask_circle {
+            return match &i {
+                Input::Keyword(k) if k == "No" => Ok(Step::Done),
+                Input::Keyword(_) | Input::Enter => self.join_apply(s),
+                _ => Err(EngineError::Other("Invalid option keyword.".into())),
+            };
+        }
         if let Some(src) = self.join_source {
             return self.join_source_input(s, src, i);
         }
@@ -396,12 +434,14 @@ impl Interactive for SelectThen {
             (Op::Move, 1, Input::Point(p)) => {
                 let d = p - self.pts[0];
                 transform_entities(s, &self.objs, &Mat3::translate(d), false)?;
+                s.move_picked_elements(d)?;
                 s.set_selection(Vec::new());
                 Ok(Step::Done)
             }
             (Op::Move, 1, Input::Enter) => {
                 let d = self.pts[0];
                 transform_entities(s, &self.objs, &Mat3::translate(d), false)?;
+                s.move_picked_elements(d)?;
                 s.set_selection(Vec::new());
                 Ok(Step::Done)
             }
@@ -439,13 +479,13 @@ impl Interactive for SelectThen {
                 };
                 if f > 1e-12 && f.is_finite() {
                     s.last_used.scale_factor = f;
-                    transform_entities(s, &self.objs, &Mat3::scale_about(self.pts[0], f), self.copy_mode)?;
+                    scale_entities(s, &self.objs, at_elevation(s, self.pts[0]), f, self.copy_mode)?;
                 }
                 s.set_selection(Vec::new());
                 Ok(Step::Done)
             }
             (Op::Mirror, 1, Input::Point(p)) => {
-                if p.near(self.pts[0], 1e-12) {
+                if p.near(self.pts[0], cadcraft_geom::EPS) {
                     return Err(EngineError::Other("Mirror line points must differ.".into()));
                 }
                 self.pts.push(p);
@@ -473,7 +513,10 @@ impl Interactive for SelectThen {
                 None if self.ref_len.is_some() => return Vec::new(),
                 None => return self.ref_from.map(|a| vec![line(a, c)]).unwrap_or_default(),
             },
-            Op::Mirror if !self.ask_erase => Mat3::mirror(base, c),
+            Op::Mirror => match self.mirror_end(c) {
+                Some(end) => Mat3::mirror(base, end),
+                None => return Vec::new(),
+            },
             _ => return Vec::new(),
         };
         let Ok(d) = s.doc() else { return Vec::new() };
@@ -488,7 +531,9 @@ impl Interactive for SelectThen {
                 k
             })
             .collect();
-        out.push(line(base, c));
+        if !self.ask_erase {
+            out.push(line(base, c));
+        }
         out
     }
     fn drag(&self, s: &Session, c: Vec2) -> Option<crate::prompt::Drag> {
@@ -501,10 +546,11 @@ impl Interactive for SelectThen {
             Op::Rotate => Mat3::rotate_about(base, base.angle_to(c)),
             Op::Scale if !self.reference => Mat3::scale_about(base, base.dist(c).max(1e-9)),
             Op::Scale => Mat3::scale_about(base, self.ref_len.and_then(|r| positive_length(Some(base.dist(c) / r)))?),
-            Op::Mirror if !self.ask_erase => Mat3::mirror(base, c),
+            Op::Mirror => Mat3::mirror(base, self.mirror_end(c)?),
             _ => return None,
         };
-        let mut extra = vec![line(base, c)];
+        // The rubber band follows the cursor only while a point is being picked.
+        let mut extra = if self.ask_erase { Vec::new() } else { vec![line(base, c)] };
         if self.op != Op::Mirror {
             return Some(crate::prompt::Drag { handles: self.objs.clone(), matrix, extra, clipboard: false });
         }
@@ -570,6 +616,9 @@ impl Interactive for DisplaceM {
             };
             if d != Vec2::ZERO {
                 transform_entities(s, &self.inner.objs, &Mat3::translate(d), self.inner.op == Op::Copy)?;
+                if self.inner.op == Op::Move {
+                    s.move_picked_elements(d)?;
+                }
             }
             s.set_selection(Vec::new());
             return Ok(Step::Done);

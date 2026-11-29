@@ -110,8 +110,8 @@ pub fn mtext_literal(s: &str) -> String {
     out
 }
 
-/// Properties set on one attribute of a block reference (an ATTRIB's layer, colour, linetype and
-/// lineweight), overriding those of its definition.
+/// Properties set on one attribute of a block reference (an ATTRIB's layer, colour, linetype,
+/// lineweight and visibility), overriding those of its definition.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AttribProps {
@@ -123,6 +123,12 @@ pub struct AttribProps {
     pub linetype: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineweight: Option<Lineweight>,
+    /// The attribute's own object visibility (an ATTRIB's group 60) where it differs from its
+    /// definition's: a title block can hide its definitions inside the block and still show the
+    /// references' attributes. Unset, the attribute shows or hides with its definition, as a
+    /// dynamic block's visibility state hides it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
 }
 
 impl AttribProps {
@@ -137,6 +143,7 @@ impl AttribProps {
             color: self.color.unwrap_or(base.color),
             linetype: self.linetype.clone().unwrap_or_else(|| base.linetype.clone()),
             lineweight: self.lineweight.unwrap_or(base.lineweight),
+            visible: self.visible.unwrap_or(base.visible),
             ..base.clone()
         }
     }
@@ -161,6 +168,25 @@ pub struct Insert {
     pub col_spacing: f64,
     #[serde(default)]
     pub row_spacing: f64,
+    /// XCLIP boundary of this reference (other references to the block are not clipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<crate::ClipBoundary>,
+}
+impl Default for Insert {
+    fn default() -> Self {
+        Insert {
+            block: String::new(),
+            insert: Vec3::ZERO,
+            scale: unit_scale(),
+            rotation: 0.0,
+            attribs: Vec::new(),
+            cols: 1,
+            rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            clip: None,
+        }
+    }
 }
 
 fn unit_scale() -> Vec3 {
@@ -172,6 +198,12 @@ fn one_u() -> u32 {
 }
 
 impl Insert {
+    /// The attributes that have a grip of their own (grips 1, 2… after the insertion point), with
+    /// their index in `attribs`: those shown and not locked in position, as AutoCAD offers them.
+    pub fn grip_attribs(&self) -> impl Iterator<Item = (usize, &Attrib)> {
+        self.attribs.iter().enumerate().filter(|(_, a)| !a.invisible && !a.modes.lock_position)
+    }
+
     /// Block-to-world transform (2D part).
     pub fn transform(&self, base: Vec2) -> Mat3 {
         Mat3::translate(self.insert.xy())

@@ -31,6 +31,8 @@ pub mod mode {
     pub const OFF: u32 = 16384;
     /// Not an OSMODE bit: snaps also find hatch objects (OSNAPHATCH = 1).
     pub const HATCH: u32 = 1 << 16;
+    /// Not an OSMODE bit: snaps don't find PDF underlays' page lines (PDFOSNAP = 0).
+    pub const NOPDF: u32 = 1 << 17;
     pub const ALL: [(u32, &str); 14] = [
         (END, "Endpoint"),
         (MID, "Midpoint"),
@@ -72,6 +74,33 @@ impl SnapHit {
             None => crate::Input::Point(self.point),
         }
     }
+
+    fn plain(mode: u32, point: Vec2) -> SnapHit {
+        SnapHit { point, mode, name: name_of(mode), viewport: None, deferred: None }
+    }
+
+    /// Where this hit sorts among the candidates near a cursor: specific snaps by distance
+    /// (Endpoint and Intersection favoured a little), then deferred snaps, then Nearest.
+    fn rank(&self, cursor: Vec2, aperture: f64) -> (u8, f64) {
+        let class = if self.deferred.is_some() {
+            1
+        } else if self.mode == mode::NEA {
+            2
+        } else {
+            0
+        };
+        (class, snap_score(self.mode, self.point, cursor, aperture))
+    }
+
+    /// The same snap as `o`: mode and point, from the same source (paper space, or one
+    /// viewport). Overlapping viewports can show different model points at one paper point;
+    /// each stays a candidate, since DIST measures in the model units of the viewport picked.
+    fn same(&self, o: &SnapHit) -> bool {
+        self.mode == o.mode
+            && self.deferred.is_some() == o.deferred.is_some()
+            && self.viewport.map(|v| v.viewport) == o.viewport.map(|v| v.viewport)
+            && self.point.near(o.point, 1e-9 * (1.0 + self.point.len()))
+    }
 }
 
 /// The curve a deferred snap refers to.
@@ -110,7 +139,7 @@ impl SnapCurve {
     }
     /// Points on the curve whose perpendicular passes through `p`; `picked` is where the curve
     /// was picked, kept when `p` is the center of a circle or arc (every radius is perpendicular).
-    fn perpendiculars(&self, p: Vec2, picked: Vec2) -> Vec<Vec2> {
+    pub(crate) fn perpendiculars(&self, p: Vec2, picked: Vec2) -> Vec<Vec2> {
         match self {
             SnapCurve::Circle { center, radius } | SnapCurve::Arc { center, radius, .. } => {
                 let u = (p - *center).normalized();
@@ -202,13 +231,24 @@ fn prim_segments(p: &Prim) -> Vec<Segment> {
 /// Tangent and perpendicular snaps need the base point (the other end of the line). With no
 /// base and `deferred` set (the prompt says it can resolve them, `Prompt.deferred`),
 /// they snap as *deferred*: the hit carries the curve and is resolved once the other end is
-/// known. Deferred hits only win where no other snap does (they are as unspecific as Nearest).
+/// known. With a base and `deferred` set, tangents to circles and circular arcs are deferred too
+/// (CIRCLE's radius: the circle around the base that touches the curve, #1512); an elliptical arc
+/// or a spline keeps its ordinary tangent from the base. Deferred hits only win
+/// where no other snap does (they are as unspecific as Nearest).
 pub fn osnap(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmode: u32, base: Option<Vec2>, deferred: bool) -> Option<SnapHit> {
     if osmode == 0 || osmode & mode::OFF != 0 {
         return None;
     }
     let ix = crate::spatial::index(d, space);
     osnap_with(d, space, &ix, cursor, aperture, osmode, base, deferred)
+}
+
+/// Every object snap within `aperture` of `cursor`, the one [`osnap`] picks first and the rest
+/// in the order Tab cycles them: specific snaps nearest first, then deferred snaps, then Nearest.
+/// Snaps seen through layout viewports are included.
+pub fn osnap_all(d: &Drawing, space: &Space, cursor: Vec2, aperture: f64, osmode: u32, base: Option<Vec2>, deferred: bool) -> Vec<SnapHit> {
+    let ix = crate::spatial::index(d, space);
+    osnap_all_with_neighborhood(d, space, &ix, cursor, aperture, osmode, base, deferred).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,19 +277,39 @@ pub(crate) fn osnap_with_neighborhood(
     base: Option<Vec2>,
     deferred: bool,
 ) -> (Option<SnapHit>, Option<Vec<Prim>>) {
+    let (all, prims) = osnap_all_with_neighborhood(d, space, ix, cursor, aperture, osmode, base, deferred);
+    (all.into_iter().next(), prims)
+}
+
+/// Every object snap near the cursor ([`osnap_all`]) and the local-space primitives gathered.
+#[allow(clippy::too_many_arguments)]
+fn osnap_all_with_neighborhood(
+    d: &Drawing,
+    space: &Space,
+    ix: &Option<std::sync::Arc<crate::spatial::SpatialIndex>>,
+    cursor: Vec2,
+    aperture: f64,
+    osmode: u32,
+    base: Option<Vec2>,
+    deferred: bool,
+) -> (Vec<SnapHit>, Option<Vec<Prim>>) {
     if osmode == 0 || osmode & mode::OFF != 0 || !cursor.is_finite() || !(aperture.is_finite() && aperture > 0.0) {
-        return (None, None);
+        return (Vec::new(), None);
     }
-    let (mut best, near_prims) = match osnap_in_with_prims(d, space, ix, cursor, aperture, osmode, base, deferred, &[], None) {
-        Some((hit, prims)) => (hit, Some(prims)),
-        None => (None, None),
+    let (mut all, near_prims) = match osnap_in_with_prims(d, space, ix, cursor, aperture, osmode, base, deferred, &[], None) {
+        Some((hits, prims)) => (hits, Some(prims)),
+        None => (Vec::new(), None),
     };
     let views = viewport::near(d, space, cursor, aperture);
     if views.is_empty() {
-        return (best, near_prims);
+        return (all, near_prims);
     }
     let model = Space::Model;
     let model_ix = crate::spatial::index(d, &model);
+    // What a click picks across spaces stays as it was: each space's best snap, and a viewport's
+    // replaces the best so far only when it scores closer. A paper-space Nearest can therefore
+    // beat an Endpoint seen through a viewport, which `ranked` alone would put first.
+    let mut pick = all.first().copied();
     for view in views {
         let model_cursor = view.to_model(cursor);
         let model_aperture = aperture / view.scale;
@@ -257,7 +317,7 @@ pub(crate) fn osnap_with_neighborhood(
         if !model_cursor.is_finite() || !(model_aperture.is_finite() && model_aperture > 0.0) || model_base.is_some_and(|p| !p.is_finite()) {
             continue;
         }
-        let hit = osnap_in(
+        let hits = osnap_in(
             d,
             &model,
             &model_ix,
@@ -268,15 +328,36 @@ pub(crate) fn osnap_with_neighborhood(
             deferred,
             &view.viewport.frozen_layers,
             Some(view.model_clip),
-        )
-        .and_then(|h| view.hit(h));
-        if let Some(hit) = hit
-            && best.as_ref().is_none_or(|b| snap_score(hit.mode, hit.point, cursor, aperture) < snap_score(b.mode, b.point, cursor, aperture))
+        );
+        if let Some(hit) = hits.first().and_then(|h| view.hit(*h))
+            && pick.as_ref().is_none_or(|b| snap_score(hit.mode, hit.point, cursor, aperture) < snap_score(b.mode, b.point, cursor, aperture))
         {
-            best = Some(hit);
+            pick = Some(hit);
+        }
+        all.extend(hits.into_iter().filter_map(|h| view.hit(h)));
+    }
+    let mut out = ranked(all, cursor, aperture);
+    if let Some(pick) = pick {
+        out.retain(|h| !h.same(&pick));
+        out.insert(0, pick);
+    }
+    (out, near_prims)
+}
+
+/// `hits` best first ([`SnapHit::rank`]), without repeats.
+fn ranked(mut hits: Vec<SnapHit>, cursor: Vec2, aperture: f64) -> Vec<SnapHit> {
+    hits.sort_by(|a, b| {
+        let (ca, sa) = a.rank(cursor, aperture);
+        let (cb, sb) = b.rank(cursor, aperture);
+        ca.cmp(&cb).then(sa.total_cmp(&sb))
+    });
+    let mut out: Vec<SnapHit> = Vec::with_capacity(hits.len());
+    for h in hits {
+        if !out.iter().any(|o| o.same(&h)) {
+            out.push(h);
         }
     }
-    (best, near_prims)
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,10 +372,11 @@ fn osnap_in(
     deferred: bool,
     frozen: &[String],
     clip: Option<Bounds2>,
-) -> Option<SnapHit> {
-    osnap_in_with_prims(d, space, ix, cursor, aperture, osmode, base, deferred, frozen, clip).and_then(|(hit, _)| hit)
+) -> Vec<SnapHit> {
+    osnap_in_with_prims(d, space, ix, cursor, aperture, osmode, base, deferred, frozen, clip).map(|(hits, _)| hits).unwrap_or_default()
 }
 
+/// The snaps near the cursor in one space, best first, and the primitives gathered there.
 #[allow(clippy::too_many_arguments)]
 fn osnap_in_with_prims(
     d: &Drawing,
@@ -307,7 +389,7 @@ fn osnap_in_with_prims(
     deferred: bool,
     frozen: &[String],
     clip: Option<Bounds2>,
-) -> Option<(Option<SnapHit>, Vec<Prim>)> {
+) -> Option<(Vec<SnapHit>, Vec<Prim>)> {
     let (mut cands, near_prims) = gather_in(d, space, ix, cursor, aperture, osmode, frozen)?;
     // Intersections between nearby primitives; Apparent Intersection also where their extensions
     // meet (lines extended, arcs as full circles: in 2D, the "apparent" crossing of objects
@@ -345,8 +427,8 @@ fn osnap_in_with_prims(
             }
         }
     }
-    let hit = finish(cands, &near_prims, cursor, aperture, osmode, base, deferred, clip);
-    Some((hit, near_prims))
+    let hits = finish(cands, &near_prims, cursor, aperture, osmode, base, deferred, clip);
+    Some((hits, near_prims))
 }
 
 fn finite_intersection_probe(cursor: Vec2, aperture: f64) -> Option<Bounds2> {
@@ -401,6 +483,12 @@ pub(crate) fn gather(
     gather_in(d, space, ix, cursor, aperture, osmode, &[])
 }
 
+/// Whether `k` is snapped to as an object: a PDF underlay's frame only while it is shown
+/// (PDFFRAME 1 or 2).
+fn snaps_to(d: &Drawing, k: &EntityKind) -> bool {
+    !(matches!(k, EntityKind::PdfUnderlay(_)) && d.header.i64("PDFFRAME", 1) == 0)
+}
+
 fn gather_in(
     d: &Drawing,
     space: &Space,
@@ -446,19 +534,116 @@ fn gather_in(
             }
         }
         let mut sink = Sink { osmode, aperture, probe, cands: &mut cands, near: &mut near_prims };
-        sink.object(&e.kind, None);
+        if snaps_to(d, &e.kind) {
+            sink.object(&e.kind, None);
+        }
         // A block reference snaps to the objects inside it, placed by its transform.
         if let EntityKind::Insert(ins) = &e.kind {
-            block_leaves(d, ins, &Mat3::IDENTITY, 0, &mut budget, frozen, &mut |k, m| sink.object(k, Some(m)));
+            block_leaves(d, ins, &Mat3::IDENTITY, 0, &mut budget, frozen, &mut |k, m| {
+                if snaps_to(d, k) {
+                    sink.object(k, Some(m));
+                }
+                // A PDF underlay in the block: the lines of its page, placed by the reference.
+                if let EntityKind::PdfUnderlay(_) = k {
+                    let mut placed = k.clone();
+                    placed.transform(m);
+                    if let EntityKind::PdfUnderlay(u) = &placed {
+                        underlay_lines(u, &probe, osmode, &mut |l| sink.object(l, None));
+                    }
+                }
+            });
         }
         if let EntityKind::Dimension(dm) = &e.kind {
             sink.dimension(d, dm, &mut budget, frozen);
+        }
+        // A PDF underlay snaps to the lines drawn on its page, met as lines near the cursor.
+        if let EntityKind::PdfUnderlay(u) = &e.kind {
+            underlay_lines(u, &probe, osmode, &mut |k| sink.object(k, None));
         }
     }
     Some((cands, near_prims))
 }
 
-/// Picks the best of the gathered candidates, adding the base-dependent and deferred snaps.
+/// Most underlay segments one snap query looks at.
+const MAX_UNDERLAY_SEGMENTS: usize = 2000;
+
+/// The segments of underlay `u`'s page lines that cross `probe`, as lines in drawing units
+/// (only their parts inside its clip boundary when it is clipped, outside it when inverted).
+fn underlay_lines(u: &cadcraft_doc::PdfUnderlay, probe: &Bounds2, osmode: u32, f: &mut dyn FnMut(&EntityKind)) {
+    // PDFOSNAP 0: no snaps on PDF underlays' pages; none on an unloaded or hidden one.
+    if osmode & mode::NOPDF != 0 || u.unloaded || u.hidden {
+        return;
+    }
+    let Some(lines) = crate::cmd::underlay::page_lines(&u.path, u.page, &u.layers_key()) else { return };
+    let o = u.insert.xy();
+    let (ax, ay) = u.axes();
+    let to = |p: Vec2| o + ax * p.x + ay * p.y;
+    // The probe in page fractions: only the runs of lines that cross it are looked at.
+    let det = ax.x * ay.y - ax.y * ay.x;
+    let from = |p: Vec2| {
+        let q = p - o;
+        Vec2::new((q.x * ay.y - q.y * ay.x) / det, (ax.x * q.y - ax.y * q.x) / det)
+    };
+    let corners = [probe.min, Vec2::new(probe.max.x, probe.min.y), probe.max, Vec2::new(probe.min.x, probe.max.y)];
+    let on_page = Bounds2::from_points(corners.map(from));
+    if !(on_page.min.is_finite() && on_page.max.is_finite()) {
+        return;
+    }
+    let clip = u.clip_outline().and_then(|c| cadcraft_render::clip::PolyClip::new(&c));
+    let mut n = 0usize;
+    for run in lines.iter().filter(|r| r.bounds.intersects(&on_page)) {
+        for w in run.points.windows(2) {
+            let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
+            let (a, b) = (to(*a), to(*b));
+            if !Bounds2::from_points([a, b]).intersects(probe) || a == b {
+                continue;
+            }
+            let pieces = match &clip {
+                Some(c) if u.clip_inverted => outside(c, a, b),
+                Some(c) => c.clip_polyline(&[a, b]),
+                None => vec![vec![a, b]],
+            };
+            for piece in pieces {
+                let (Some(a), Some(b)) = (piece.first(), piece.last()) else { continue };
+                n += 1;
+                if n > MAX_UNDERLAY_SEGMENTS {
+                    return;
+                }
+                f(&EntityKind::Line(cadcraft_doc::Line { a: a.to3(0.0), b: b.to3(0.0) }));
+            }
+        }
+    }
+}
+
+/// The parts of segment `a`–`b` outside clip region `c`.
+fn outside(c: &cadcraft_render::clip::PolyClip, a: Vec2, b: Vec2) -> Vec<Vec<Vec2>> {
+    let poly = c.polygon();
+    let d = b - a;
+    let mut ts = vec![0.0, 1.0];
+    for (i, p) in poly.iter().enumerate() {
+        let Some(q) = poly.get((i + 1) % poly.len()) else { continue };
+        let e = *q - *p;
+        let den = d.x * e.y - d.y * e.x;
+        if den.abs() < 1e-300 {
+            continue;
+        }
+        let w = *p - a;
+        let (t, s) = ((w.x * e.y - w.y * e.x) / den, (w.x * d.y - w.y * d.x) / den);
+        if t.is_finite() && (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&s) {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.windows(2)
+        .filter_map(|w| {
+            let (t0, t1) = (*w.first()?, *w.get(1)?);
+            (t1 - t0 > 1e-12 && !c.contains(a + d * ((t0 + t1) / 2.0))).then(|| vec![a + d * t0, a + d * t1])
+        })
+        .collect()
+}
+
+/// Ranks the gathered candidates within the aperture ([`ranked`]), adding the base-dependent
+/// snaps, the deferred snaps and Nearest.
 #[allow(clippy::too_many_arguments)]
 fn finish(
     mut cands: Vec<(u32, Vec2)>,
@@ -469,7 +654,7 @@ fn finish(
     base: Option<Vec2>,
     deferred: bool,
     clip: Option<Bounds2>,
-) -> Option<SnapHit> {
+) -> Vec<SnapHit> {
     // Perpendicular / tangent from the base point.
     if let Some(bp) = base {
         for p in near_prims {
@@ -491,6 +676,8 @@ fn finish(
             }
             if osmode & mode::TAN != 0 {
                 let pts = match p {
+                    // A deferred prompt resolves tangents to circles and arcs itself.
+                    Prim::Seg(Segment::Arc { .. }) | Prim::Circle(_) if deferred => Vec::new(),
                     // Only the tangent points that lie on the arc itself (not its circle).
                     Prim::Seg(Segment::Arc { arc, .. }) => Circle::new(arc.center, arc.radius)
                         .tangent_points(bp)
@@ -507,20 +694,10 @@ fn finish(
         }
     }
     let visible = |p: Vec2| p.is_finite() && clip.is_none_or(|c| c.contains(p));
-    let best = cands.iter().filter(|(_, p)| visible(*p) && p.dist(cursor) <= aperture).min_by(|a, b| {
-        // Prefer more specific modes when nearly equidistant.
-        let da = snap_score(a.0, a.1, cursor, aperture);
-        let db = snap_score(b.0, b.1, cursor, aperture);
-        da.total_cmp(&db)
-    });
-    if let Some((m, p)) = best {
-        return Some(SnapHit { point: *p, mode: *m, name: name_of(*m), viewport: None, deferred: None });
-    }
-    if base.is_none()
-        && deferred
-        && let Some(h) = deferred_hit(near_prims, cursor, aperture, osmode, clip)
-    {
-        return Some(h);
+    let mut hits: Vec<SnapHit> =
+        cands.into_iter().filter(|(_, p)| visible(*p) && p.dist(cursor) <= aperture).map(|(m, p)| SnapHit::plain(m, p)).collect();
+    if base.is_none() && deferred {
+        hits.extend(deferred_hits(near_prims, cursor, aperture, osmode, clip));
     }
     if osmode & mode::NEA != 0 {
         // The closest point of all nearby objects, whatever their drawing order.
@@ -540,12 +717,13 @@ fn finish(
             }
         }
         if let Some((_, p)) = nb {
-            return Some(SnapHit { point: p, mode: mode::NEA, name: "Nearest", viewport: None, deferred: None });
+            hits.push(SnapHit { point: p, mode: mode::NEA, name: "Nearest", viewport: None, deferred: None });
         }
     }
-    None
+    ranked(hits, cursor, aperture)
 }
 
+/// Prefer more specific modes when nearly equidistant.
 fn snap_score(mode: u32, point: Vec2, cursor: Vec2, aperture: f64) -> f64 {
     point.dist(cursor) - if mode == mode::INT || mode == mode::END { aperture * 0.15 } else { 0.0 }
 }
@@ -572,6 +750,23 @@ impl Sink<'_> {
             return;
         }
         let at = |p: Vec2| xf.map_or(p, |m| m.apply(p));
+        if let EntityKind::Image(image) = kind {
+            let a = image.insert.xy();
+            let u = image.u.xy() * image.size.x;
+            let v = image.v.xy() * image.size.y;
+            let corners = [a, a + u, a + u + v, a + v];
+            if osmode & mode::END != 0 {
+                self.cands.extend(corners.iter().map(|p| (mode::END, at(*p))));
+            }
+            if osmode & mode::MID != 0 {
+                for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)).take(4) {
+                    self.cands.push((mode::MID, at((*a + *b) * 0.5)));
+                }
+            }
+            if osmode & mode::CEN != 0 {
+                self.cands.push((mode::CEN, at(a + (u + v) * 0.5)));
+            }
+        }
         if osmode & mode::END != 0
             && let EntityKind::Solid(s) | EntityKind::Trace(s) = kind
         {
@@ -714,8 +909,13 @@ impl Sink<'_> {
                     rows: 1,
                     col_spacing: 0.0,
                     row_spacing: 0.0,
+                    clip: None,
                 };
-                block_leaves(d, &ins, &Mat3::IDENTITY, 0, budget, frozen, &mut |k, m| self.object(k, Some(m)));
+                block_leaves(d, &ins, &Mat3::IDENTITY, 0, budget, frozen, &mut |k, m| {
+                    if snaps_to(d, k) {
+                        self.object(k, Some(m));
+                    }
+                });
             }
             None => {
                 let g = cadcraft_render::dimension_in(d, dm);
@@ -760,7 +960,15 @@ fn dim_def_points(dm: &cadcraft_doc::Dimension) -> Vec<Vec2> {
 /// Calls `f` with each object drawn by a block reference and the transform placing it, nested
 /// references expanded (within [`MAX_BLOCK_DEPTH`] levels and `budget` objects); objects that
 /// aren't drawn (hidden, on a layer that is off or frozen, attribute definitions) are left out.
-fn block_leaves(d: &Drawing, ins: &Insert, m: &Mat3, depth: usize, budget: &mut usize, frozen: &[String], f: &mut dyn FnMut(&EntityKind, &Mat3)) {
+pub(crate) fn block_leaves(
+    d: &Drawing,
+    ins: &Insert,
+    m: &Mat3,
+    depth: usize,
+    budget: &mut usize,
+    frozen: &[String],
+    f: &mut dyn FnMut(&EntityKind, &Mat3),
+) {
     if depth >= MAX_BLOCK_DEPTH {
         return;
     }
@@ -813,22 +1021,13 @@ fn prim_near(p: &Prim, probe: &Bounds2, aperture: f64) -> bool {
     b.expand(aperture).intersects(probe)
 }
 
-/// The rotation-and-uniform-scale factor of `m`'s linear part (mirroring allowed), or `None`
-/// when it distorts shapes (non-uniform scale or shear).
-fn similarity_scale(m: &Mat3) -> Option<f64> {
-    let (u, v) = (Vec2::new(m.a, m.b), Vec2::new(m.c, m.d));
-    let (lu, lv) = (u.len(), v.len());
-    let tol = 1e-9 * lu.max(lv);
-    ((lu - lv).abs() <= tol && u.dot(v).abs() <= tol * lu.max(lv) && lu > 0.0).then_some(lu)
-}
-
 /// `p` placed by the affine transform `m`, exactly: circles and arcs under a non-uniform scale
 /// become ellipses and elliptical arcs.
-fn xform_prim(p: &Prim, m: &Mat3) -> Prim {
+pub(crate) fn xform_prim(p: &Prim, m: &Mat3) -> Prim {
     let mirror = m.is_mirroring();
     match p {
         Prim::Seg(Segment::Line(l)) => Prim::Seg(Segment::Line(cadcraft_geom::Line::new(m.apply(l.a), m.apply(l.b)))),
-        Prim::Seg(Segment::Arc { arc, ccw }) => match similarity_scale(m) {
+        Prim::Seg(Segment::Arc { arc, ccw }) => match m.similarity_scale() {
             Some(s) => {
                 let c = m.apply(arc.center);
                 let (a0, a1) = (c.angle_to(m.apply(arc.start_point())), c.angle_to(m.apply(arc.end_point())));
@@ -837,14 +1036,14 @@ fn xform_prim(p: &Prim, m: &Mat3) -> Prim {
             }
             None => {
                 let e = Ellipse { center: arc.center, major: Vec2::X * arc.radius, ratio: 1.0, start: arc.start, end: arc.end };
-                Prim::Ellipse(xform_ellipse(&e, m))
+                Prim::Ellipse(e.transformed(m))
             }
         },
-        Prim::Circle(c) => match similarity_scale(m) {
+        Prim::Circle(c) => match m.similarity_scale() {
             Some(s) => Prim::Circle(Circle::new(m.apply(c.center), c.radius * s)),
-            None => Prim::Ellipse(xform_ellipse(&Ellipse::full(c.center, Vec2::X * c.radius, 1.0), m)),
+            None => Prim::Ellipse(Ellipse::full(c.center, Vec2::X * c.radius, 1.0).transformed(m)),
         },
-        Prim::Ellipse(e) => Prim::Ellipse(xform_ellipse(e, m)),
+        Prim::Ellipse(e) => Prim::Ellipse(e.transformed(m)),
         Prim::Spline(s) => {
             let mut s = s.clone();
             s.control.iter_mut().chain(s.fit.iter_mut()).for_each(|q| *q = m.apply(*q));
@@ -856,27 +1055,11 @@ fn xform_prim(p: &Prim, m: &Mat3) -> Prim {
     }
 }
 
-/// The image of an ellipse (or elliptical arc) under an affine transform: the conjugate
-/// semi-diameters `A·major`, `A·minor` give the new principal axes; parameters shift with them
-/// (and reverse under a mirroring transform).
-fn xform_ellipse(e: &Ellipse, m: &Mat3) -> Ellipse {
-    let center = m.apply(e.center);
-    let (am, an) = (m.apply_vec(e.major), m.apply_vec(e.minor()));
-    // |am·cos t + an·sin t| is largest at t0: the new major axis.
-    let t0 = 0.5 * (2.0 * am.dot(an)).atan2(am.dot(am) - an.dot(an));
-    let (s0, c0) = t0.sin_cos();
-    let (u, v) = (am * c0 + an * s0, an * c0 - am * s0);
-    let ratio = if u.len() > 0.0 { (v.len() / u.len()).min(1.0) } else { 1.0 };
-    if e.is_full() {
-        return Ellipse::full(center, u, ratio);
-    }
-    let (start, end) = if u.cross(v) >= 0.0 { (e.start - t0, e.end - t0) } else { (t0 - e.end, t0 - e.start) };
-    Ellipse { center, major: u, ratio, start: cadcraft_geom::norm_angle(start), end: cadcraft_geom::norm_angle(end) }
-}
-
-/// The nearest deferred tangent/perpendicular within `aperture` of `cursor`.
-fn deferred_hit(prims: &[Prim], cursor: Vec2, aperture: f64, osmode: u32, clip: Option<Bounds2>) -> Option<SnapHit> {
-    let mut best: Option<(f64, SnapHit)> = None;
+/// Every deferred tangent and perpendicular within `aperture` of `cursor`: one per curve and
+/// mode, in drawing order (the caller ranks them), so Tab can cycle from the tangent to the
+/// perpendicular on the same circle.
+fn deferred_hits(prims: &[Prim], cursor: Vec2, aperture: f64, osmode: u32, clip: Option<Bounds2>) -> Vec<SnapHit> {
+    let mut hits = Vec::new();
     for p in prims {
         let curve = match p {
             Prim::Circle(c) => SnapCurve::Circle { center: c.center, radius: c.radius },
@@ -885,32 +1068,28 @@ fn deferred_hit(prims: &[Prim], cursor: Vec2, aperture: f64, osmode: u32, clip: 
             Prim::Infinite { base, dir, .. } => SnapCurve::Line { a: *base, b: *base + *dir },
             _ => continue,
         };
-        let (m, name, at) = match curve {
-            SnapCurve::Circle { center, radius } if osmode & mode::TAN != 0 => {
-                (mode::TAN, "Deferred Tangent", Circle::new(center, radius).closest(cursor))
-            }
-            SnapCurve::Circle { center, radius } if osmode & mode::PER != 0 => {
-                (mode::PER, "Deferred Perpendicular", Circle::new(center, radius).closest(cursor))
-            }
-            SnapCurve::Arc { center, radius, start, end } if osmode & mode::TAN != 0 => {
-                (mode::TAN, "Deferred Tangent", cadcraft_geom::Arc::new(center, radius, start, end).closest(cursor))
-            }
-            SnapCurve::Arc { center, radius, start, end } if osmode & mode::PER != 0 => {
-                (mode::PER, "Deferred Perpendicular", cadcraft_geom::Arc::new(center, radius, start, end).closest(cursor))
-            }
-            SnapCurve::Line { a, b } if osmode & mode::PER != 0 => {
-                // Pick on the drawn extent: a segment's own span, an xline/ray anywhere.
+        // Where the curve was picked: a circle's, an arc's or a segment's own span, an xline/ray
+        // anywhere.
+        let at = match curve {
+            SnapCurve::Circle { center, radius } => Circle::new(center, radius).closest(cursor),
+            SnapCurve::Arc { center, radius, start, end } => cadcraft_geom::Arc::new(center, radius, start, end).closest(cursor),
+            SnapCurve::Line { a, b } => {
                 let l = cadcraft_geom::Line::new(a, b);
-                (mode::PER, "Deferred Perpendicular", if matches!(p, Prim::Seg(_)) { l.closest(cursor) } else { l.project(cursor) })
+                if matches!(p, Prim::Seg(_)) { l.closest(cursor) } else { l.project(cursor) }
             }
-            _ => continue,
         };
-        let dd = at.dist(cursor);
-        if at.is_finite() && clip.is_none_or(|c| c.contains(at)) && dd <= aperture && best.is_none_or(|(bd, _)| dd < bd) {
-            best = Some((dd, SnapHit { point: at, mode: m, name, viewport: None, deferred: Some(Deferred { mode: m, curve, at }) }));
+        if !(at.is_finite() && clip.is_none_or(|c| c.contains(at)) && at.dist(cursor) <= aperture) {
+            continue;
+        }
+        let modes: &[(u32, &'static str)] = match curve {
+            SnapCurve::Circle { .. } | SnapCurve::Arc { .. } => &[(mode::TAN, "Deferred Tangent"), (mode::PER, "Deferred Perpendicular")],
+            SnapCurve::Line { .. } => &[(mode::PER, "Deferred Perpendicular")],
+        };
+        for &(m, name) in modes.iter().filter(|(m, _)| osmode & m != 0) {
+            hits.push(SnapHit { point: at, mode: m, name, viewport: None, deferred: Some(Deferred { mode: m, curve, at }) });
         }
     }
-    best.map(|(_, h)| h)
+    hits
 }
 
 /// Solve a line whose ends may be deferred tangent/perpendicular snaps: returns its two
@@ -1051,6 +1230,17 @@ pub fn ortho(base: Vec2, p: Vec2) -> Vec2 {
     if d.x.abs() >= d.y.abs() { Vec2::new(p.x, base.y) } else { Vec2::new(base.x, p.y) }
 }
 
+/// [`ortho`] along axes turned by `angle` radians (the current UCS's).
+pub fn ortho_at(base: Vec2, p: Vec2, angle: f64) -> Vec2 {
+    if !angle.is_finite() || angle == 0.0 {
+        return ortho(base, p);
+    }
+    let d = (p - base).rotate(-angle);
+    let along = if d.x.abs() >= d.y.abs() { Vec2::new(d.x, 0.0) } else { Vec2::new(0.0, d.y) };
+    let r = base + along.rotate(angle);
+    if r.is_finite() { r } else { p }
+}
+
 /// Polar tracking: if the direction base→p is within `tol` radians of a multiple of `inc`,
 /// return the point projected onto that ray and the angle.
 pub fn polar(base: Vec2, p: Vec2, inc: f64, tol: f64) -> Option<(Vec2, f64)> {
@@ -1084,10 +1274,24 @@ pub fn grid_snap(p: Vec2, unit: Vec2, origin: Vec2, angle: f64) -> Vec2 {
     if s.is_finite() { s } else { p }
 }
 
-/// The snap grid's origin (SNAPBASE) and rotation in radians (SNAPANG, in degrees) of a drawing.
+/// The snap grid's origin (SNAPBASE) and rotation in radians (SNAPANG, in degrees) of a drawing,
+/// as stored: in the UCS ([`grid_frame_in`] places them in the world).
 pub fn grid_frame(d: &Drawing) -> (Vec2, f64) {
     let base = d.header.point("SNAPBASE").map(|p| p.xy()).filter(|p| p.is_finite()).unwrap_or(Vec2::ZERO);
     (base, d.header.f64("SNAPANG", 0.0).to_radians())
+}
+
+/// The snap grid's origin and rotation in world coordinates, for `space`: SNAPBASE is a point of
+/// the current UCS and SNAPANG is measured from its X axis, so the grid and grid snap lie in the
+/// UCS (in the World UCS while it is tilted out of the XY plane).
+pub fn grid_frame_in(d: &Drawing, space: &Space) -> (Vec2, f64) {
+    let (base, angle) = grid_frame(d);
+    let ucs = crate::ucs::current_frame(d, space);
+    if !ucs.is_planar() {
+        return (base, angle);
+    }
+    let (o, a) = (ucs.to_wcs(base), ucs.rotation() + angle);
+    if o.is_finite() && a.is_finite() { (o, a) } else { (base, angle) }
 }
 
 #[cfg(test)]
@@ -1122,6 +1326,23 @@ mod tests {
         assert_eq!(h.name, "Intersection");
     }
 
+    /// Tab cycling sees every snap within the aperture: specific snaps nearest first (Intersection
+    /// favoured), then deferred snaps, then Nearest, and no snap twice; the first is what `osnap`
+    /// picks.
+    #[test]
+    fn osnap_all_ranks_every_candidate() {
+        let d = drawing();
+        let modes = mode::END | mode::MID | mode::INT | mode::NEA;
+        let all = osnap_all(&d, &Space::Model, Vec2::new(5.2, 0.2), 0.5, modes, None, false);
+        assert_eq!(all.iter().map(|h| h.mode).collect::<Vec<_>>(), [mode::INT, mode::MID, mode::NEA], "{all:?}");
+        assert_eq!(all[0].point, osnap(&d, &Space::Model, Vec2::new(5.2, 0.2), 0.5, modes, None, false).unwrap().point);
+        // On the circle: its quadrant, then the deferred tangent and perpendicular at the same spot.
+        let all = osnap_all(&d, &Space::Model, Vec2::new(22.1, 0.1), 0.5, mode::QUA | mode::TAN | mode::PER, None, true);
+        let kinds: Vec<(u32, bool)> = all.iter().map(|h| (h.mode, h.deferred.is_some())).collect();
+        assert_eq!(kinds, [(mode::QUA, false), (mode::TAN, true), (mode::PER, true)], "{all:?}");
+        assert!(osnap_all(&d, &Space::Model, Vec2::new(50.0, 50.0), 0.5, modes, None, false).is_empty());
+    }
+
     #[test]
     fn center_quadrant_tangent() {
         let d = drawing();
@@ -1129,6 +1350,28 @@ mod tests {
         assert!(osnap(&d, &Space::Model, Vec2::new(20.0, 2.1), 0.5, mode::QUA, None, false).unwrap().point.near(Vec2::new(20.0, 2.0), 1e-9));
         let t = osnap(&d, &Space::Model, Vec2::new(19.9, 1.9), 1.0, mode::TAN, Some(Vec2::new(10.0, 0.0)), false);
         assert!(t.is_some());
+    }
+
+    #[test]
+    fn center_snaps_from_the_curve_far_from_it() {
+        let mut d = Drawing::new_imperial();
+        let arc = cadcraft_doc::Arc { center: Vec3::new(100.0, 50.0, 0.0), radius: 80.0, start: 30f64.to_radians(), end: 150f64.to_radians() };
+        d.add(&Space::Model, Common::default(), EntityKind::Arc(arc)).unwrap();
+        let on_arc = Vec2::polar(Vec2::new(100.0, 50.0), 80.1, 70f64.to_radians());
+        let h = osnap(&d, &Space::Model, on_arc, 0.5, mode::CEN, None, false).unwrap();
+        assert_eq!((h.mode, h.point), (mode::CEN, Vec2::new(100.0, 50.0)));
+        // Without Center, or away from the curve, nothing.
+        assert!(osnap(&d, &Space::Model, on_arc, 0.5, mode::END | mode::MID, None, false).is_none());
+        assert!(osnap(&d, &Space::Model, Vec2::polar(Vec2::new(100.0, 50.0), 81.0, 70f64.to_radians()), 0.5, mode::CEN, None, false).is_none());
+        // Past the arc's ends, its circle isn't hovered.
+        assert!(osnap(&d, &Space::Model, Vec2::polar(Vec2::new(100.0, 50.0), 80.0, -30f64.to_radians()), 0.5, mode::CEN, None, false).is_none());
+        // A snap under the cursor still wins: the arc's midpoint.
+        let top = Vec2::new(100.2, 130.1);
+        assert_eq!(osnap(&d, &Space::Model, top, 0.5, mode::CEN | mode::MID, None, false).unwrap().mode, mode::MID);
+        // A full circle, too.
+        let d = drawing();
+        let h = osnap(&d, &Space::Model, Vec2::new(21.0, 1.8), 0.5, mode::CEN, None, false).unwrap();
+        assert_eq!(h.point, Vec2::new(20.0, 0.0));
     }
 
     #[test]
@@ -1180,9 +1423,14 @@ mod tests {
         let df = h.deferred.unwrap();
         assert_eq!(df.curve, SnapCurve::Circle { center: Vec2::new(20.0, 0.0), radius: 2.0 });
         assert_eq!(h.input(), crate::Input::Deferred(df));
-        // With a base it is an ordinary tangent.
-        let t = osnap(&d, &Space::Model, Vec2::new(19.9, 1.9), 1.0, mode::TAN, Some(Vec2::new(10.0, 0.0)), true).unwrap();
+        // With a base it is an ordinary tangent, unless the prompt resolves it (CIRCLE's radius).
+        let t = osnap(&d, &Space::Model, Vec2::new(19.9, 1.9), 1.0, mode::TAN, Some(Vec2::new(10.0, 0.0)), false).unwrap();
         assert!(t.deferred.is_none() && t.name == "Tangent");
+        let t = osnap(&d, &Space::Model, at, 0.5, mode::TAN, Some(Vec2::new(10.0, 0.0)), true).unwrap();
+        assert_eq!(t.name, "Deferred Tangent");
+        // A perpendicular from the base is still resolved from it.
+        let p = osnap(&d, &Space::Model, Vec2::new(2.0, 0.2), 0.5, mode::PER, Some(Vec2::new(2.0, 5.0)), true).unwrap();
+        assert!(p.deferred.is_none() && p.point.near(Vec2::new(2.0, 0.0), 1e-9));
         // A specific snap still wins over a deferred one.
         let q = osnap(&d, &Space::Model, at, 0.5, mode::TAN | mode::QUA, None, true).unwrap();
         assert_eq!(q.mode, mode::QUA);

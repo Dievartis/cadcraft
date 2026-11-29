@@ -8,7 +8,7 @@ and what is not there yet.
 | LISP routines (`.lsp`) | Run with APPLOAD or `(load "name")`. The core language, `command`, entity lists, selection sets, `get…` input and `c:` commands work. | [autolisp.md](autolisp.md) |
 | Startup LISP (`acad.lsp`, `acaddoc.lsp`) | Loaded from the support folder at startup and for each drawing. | [autolisp.md](autolisp.md#at-startup) |
 | Scripts (`.scr`) | SCRIPT (Tools > Run Script...), `cadcraft-cli run --script-file`, and script text over MCP and the control channel. | below |
-| Command aliases (`.pgp`) | ALIASEDIT `{file}` loads an alias file for the session; REINIT reads it again. | below |
+| Command aliases (`.pgp`) | ALIASEDIT `{file}` loads an alias file and keeps it; the aliases and the file survive restarts. REINIT reads it again. | below |
 | Compiled plug-ins (C++, .NET) | Not supported. A plug-in API is planned, for plug-ins written in Rust and compiled to WebAssembly. | [gaps.md](gaps.md) (E4) |
 | Programs that drive the CAD program from outside | The JSON control channel, the MCP server and `cadcraft-cli`. Any language that can open a TCP socket or start a process can use them. | below |
 
@@ -32,11 +32,44 @@ in the app, or headless:
 cadcraft-cli run drawing.dxf --script-file setup.scr --save out.dxf
 ```
 
+As in AutoCAD, a line end ends an input, and so does a space. Three things keep their spaces: a
+command's free-text prompt (TEXT or MTEXT contents) takes the rest of the line, a
+`command {json}` call takes the rest of its line, and a LISP expression keeps the spaces inside
+its parentheses. A LISP routine's text prompt still splits at spaces. An empty input (an empty
+line, two spaces in a row, a space at the end of a line) is Enter. A command that keeps prompting
+after its last input, such as LINE or PLINE, needs that Enter once it's done, or the next line
+answers its prompt:
+
+```
+LINE 0,0 @30,0
+
+CIRCLE 15,15 6
+```
+
+Without the empty line, `CIRCLE` would be refused as a point and `15,15` and `6` would become more
+segments of the line. Script text sent as a string (`--script`, the MCP `script` tool) needs the
+empty line's own line end too: `"LINE 0,0 @30,0\n\n"` ends LINE, but a single trailing `\n` adds no
+empty line, and empty text runs nothing.
+
+If anything still waits for input at the end of a `cadcraft-cli run` (a command, or a LISP routine
+in a `get…` function), the CLI notes it with its prompt. It checks once, after the last step, so
+input an earlier `--script` left waiting that a later `--script` answers gets no note. The MCP
+`script` tool's result shows what waits after each call in `state.prompt`.
+
 ## Command aliases
 
-ALIASEDIT reads a `.pgp` alias file (`ALIAS, *COMMAND` lines) and adds its aliases for the rest of
-the session. Lines that would start external programs are skipped. From a script or the control
-channel: `aliasedit {"file": "/path/to/aliases.pgp"}`.
+ALIASEDIT reads a `.pgp` alias file (`ALIAS, *COMMAND` lines); its aliases replace the ones you
+had. Lines that would start external programs are skipped. From a script or the control channel:
+`aliasedit {"file": "/path/to/aliases.pgp"}`. The Command Aliases dialog's **Import…** button picks
+a `.pgp` file, loads it the same way, shows its path and warnings, and remembers the folder it came
+from; on the web (no native file dialog) type `ALIASEDIT` with the file's contents in its `text`
+parameter instead.
+
+Aliases are user settings, never part of a drawing. The desktop and web apps keep them, and the
+file REINIT reads, with your other preferences, so aliases added, edited, imported or removed in
+the Command Aliases dialog (or with ALIASEDIT's `set`, `remove` and `clear`) are there after a
+restart, and REINIT reads the same file again. The headless CLI keeps no preferences: there,
+aliases last for that run.
 
 ## Driving CADCraft from another program
 

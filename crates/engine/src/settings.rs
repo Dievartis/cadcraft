@@ -16,6 +16,9 @@ pub struct Settings {
     pub snapunit: Vec2,
     /// OSNAPHATCH: object snaps find hatch objects (off by default, as in AutoCAD).
     pub osnaphatch: bool,
+    /// PDFOSNAP: object snaps find the lines of PDF underlays' pages (on by default). A session
+    /// setting: every drawing follows it and none saves it.
+    pub pdfosnap: bool,
     /// GRIDUNIT in a drafting settings snapshot; zero components follow SNAPUNIT.
     pub gridunit: Vec2,
     /// Major grid line every N minor lines (GRIDMAJOR).
@@ -27,6 +30,10 @@ pub struct Settings {
     pub measureinit: bool,
     /// -VIEW sEttings > Layer snapshot: named views save the layer settings with them.
     pub view_layer_snapshot: bool,
+    /// -LAYER stAte Save: the properties a new layer state restores (its mask), as the last Save
+    /// left them. AutoCAD 2024 keeps these toggles in the registry from one Save to the next
+    /// (measured); Edit doesn't change them.
+    pub layer_state_mask: u32,
     pub dynmode: bool,
     /// DYNDIGRIP: which dimensions grip dimensional input shows while a grip is stretched (bits:
     /// 1 resulting length, 2 length change, 4 absolute angle, 8 angle change, 16 radius); read
@@ -71,9 +78,15 @@ pub struct Settings {
     /// FILEDIA: kept for routines that switch file dialogs off around a script; no command reads it yet.
     pub filedia: bool,
     pub pickadd: bool,
+    /// BVMODE: objects the Block Editor's visibility state hides are hidden (false, 0) or shown
+    /// dimmed and can be picked (true, 1), as BVSHOW needs them.
+    pub bvmode: bool,
     /// PICKDRAG: false = two-click windows (0), true = clicks or dragging (2).
     /// Drag-only mode (1) is not supported yet.
     pub pickdrag: bool,
+    /// MBUTTONPAN: the middle button pans the view and a double middle click zooms to the
+    /// extents (1); off (0), a middle click opens the object snap menu at the cursor instead.
+    pub mbuttonpan: bool,
     /// PICKSTYLE: bit 1 picks whole selectable groups ([`cmd::groups`]), bit 2 associative hatches
     /// with their boundaries (stored, not used yet).
     pub pickstyle: u8,
@@ -81,6 +94,9 @@ pub struct Settings {
     pub cursorsize: f64,
     /// MAXARRAY: the most objects one array command creates (items × selected objects).
     pub maxarray: u64,
+    /// SPELLDICTIONARY: the user dictionary file SPELL reads and adds words to. A user
+    /// setting, never taken from a drawing (empty: `user.dic` in the settings folder).
+    pub spelldictionary: String,
     /// SNAPSTYL 1: isometric snap and grid, ortho and crosshair along the isometric plane's axes.
     pub isodraft: bool,
     /// SNAPISOPAIR: the current isometric plane (ISOPLANE, F5).
@@ -125,8 +141,23 @@ pub struct Settings {
     pub polarsnap: bool,
     /// POLARDIST: the PolarSnap step; 0 uses the snap X spacing.
     pub polardist: f64,
+    /// The current UCS's X axis, radians from world +X: ortho, polar and object snap tracking
+    /// work along the UCS axes. Filled in by [`Session::drafting_settings`]; not a setting.
+    #[serde(skip)]
+    pub ucs_angle: f64,
     /// AUDITCTL: 1 creates an audit report (.adt) file when AUDIT is run (default: 0).
     pub auditctl: bool,
+    /// ATTREQ: 0 inserts blocks with their attributes' default values instead of asking for them
+    /// (default: 1).
+    pub attreq: bool,
+}
+
+impl Settings {
+    /// The snap bits the settings add to OSMODE's: hatches found (OSNAPHATCH), PDF pages not
+    /// (PDFOSNAP 0).
+    pub fn snap_extras(&self) -> u32 {
+        (if self.osnaphatch { snap::mode::HATCH } else { 0 }) | if self.pdfosnap { 0 } else { snap::mode::NOPDF }
+    }
 }
 
 impl Default for Settings {
@@ -140,11 +171,13 @@ impl Default for Settings {
             snapmode: false,
             snapunit: Vec2::new(0.5, 0.5),
             osnaphatch: false,
+            pdfosnap: true,
             gridunit: Vec2::new(0.5, 0.5),
             gridmajor: 5,
             zoomfactor: 60,
             measureinit: false,
             view_layer_snapshot: true,
+            layer_state_mask: cadcraft_doc::LayerState::ALL,
             dynmode: true,
             dyndigrip: 31,
             dyndivis: 1,
@@ -165,11 +198,14 @@ impl Default for Settings {
             cmdecho: true,
             filedia: true,
             pickadd: true,
+            bvmode: false,
             pickdrag: true,
+            mbuttonpan: true,
             pickstyle: 1,
             gripsize: 5.0,
             cursorsize: 5.0,
             maxarray: 100_000,
+            spelldictionary: String::new(),
             isodraft: false,
             isoplane: snap::iso::IsoPlane::Left,
             annoallvisible: true,
@@ -190,7 +226,9 @@ impl Default for Settings {
             polaraddang: Vec::new(),
             polarsnap: false,
             polardist: 0.0,
+            ucs_angle: 0.0,
             auditctl: false,
+            attreq: true,
         }
     }
 }
