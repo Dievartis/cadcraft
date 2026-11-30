@@ -50,6 +50,7 @@ pub mod wallstyledlg;
 // The Find and Replace window behind the FIND command.
 pub mod finddlg;
 pub mod hatchdlg;
+mod renamedlg;
 mod line_editor;
 mod mtext_editor;
 mod panel_state;
@@ -450,6 +451,7 @@ pub struct CadApp {
     pub part_lib: Option<partlibdlg::PartLibState>,
     /// The Hatch and Gradient dialog while open or picking ([`hatchdlg`]).
     pub hatch_dlg: Option<hatchdlg::HatchDlgState>,
+    rename_dlg: Option<renamedlg::State>,
     /// The Edit Attributes dialog ([`attedit`]).
     pub attedit: attedit::State,
     /// The Edit Block Definition dialog ([`bedit`]).
@@ -596,6 +598,7 @@ impl CadApp {
             ctrl_dlg: None,
             part_lib: None,
             hatch_dlg: None,
+            rename_dlg: None,
             attedit: attedit::State::default(),
             bedit: bedit::State::default(),
             #[cfg(not(target_arch = "wasm32"))]
