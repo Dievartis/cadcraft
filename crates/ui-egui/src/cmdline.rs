@@ -19,7 +19,7 @@ pub struct CmdLine {
     pub history: Vec<String>,
     pub history_pos: Option<usize>,
     /// Explicit keyboard choice and the command prefix it belongs to.
-    suggestion: Option<(String, usize)>,
+    suggestion: Option<(String, String)>,
     /// What was typed at command prompts (not command names), oldest first: the in-command
     /// shortcut menu's Recent Input.
     pub recent_input: Vec<String>,
@@ -104,8 +104,11 @@ fn tab(app: &mut CadApp) {
             }
             app.cmd.first_active = Some(app.cmd.buffer.clone());
         }
-    } else if let Some(s) = suggestions_in(&app.session, &app.cmd.buffer).get(app.cmd.suggestion_index().unwrap_or(0)) {
-        app.cmd.buffer = s.id.clone();
+    } else {
+        let rows = suggestions_in(&app.session, &app.cmd.buffer);
+        if let Some(s) = rows.get(app.cmd.suggestion_index(&rows).unwrap_or(0)) {
+            app.cmd.buffer = s.id.clone();
+        }
     }
 }
 
@@ -190,9 +193,18 @@ fn suggestions(prefix: &str, is_own_command: &dyn Fn(&str) -> bool) -> Vec<Sugge
     out
 }
 
+fn row_id(command: &str) -> egui::Id {
+    crate::framework::drawing_id().with(("command suggestion", command))
+}
+
 impl CmdLine {
-    fn suggestion_index(&self) -> Option<usize> {
-        self.suggestion.as_ref().filter(|(prefix, _)| prefix == &self.buffer).map(|(_, index)| *index)
+    fn suggestion_index(&self, rows: &[Suggestion]) -> Option<usize> {
+        let command = self.selected_command()?;
+        rows.iter().position(|row| row.id == command)
+    }
+
+    fn selected_command(&self) -> Option<&str> {
+        self.suggestion.as_ref().filter(|(prefix, _)| prefix == &self.buffer).map(|(_, command)| command.as_str())
     }
 
     /// Track the selection: a new selection starts with nothing typed since.
@@ -362,7 +374,8 @@ fn enable_ime(app: &mut CadApp, ctx: &egui::Context) {
 
 /// Handle keyboard input destined for the command line (with nothing or the drawing focused).
 pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
-    if crate::framework::widget_has_keyboard(ctx) {
+    let row_focus = app.cmd.suggestion.as_ref().map(|(_, cmd)| row_id(cmd));
+    if crate::framework::widget_has_keyboard(ctx) && !row_focus.is_some_and(|id| ctx.memory(|m| m.has_focus(id))) {
         app.cmd.preedit.clear();
         app.cmd.ime_on = false;
         return;
@@ -418,6 +431,7 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                 _ => {}
             }
         }
+        let previous = app.cmd.selected_command().map(row_id);
         match ev {
             egui::Event::Text(t) => {
                 if t == " " && !space_is_text {
@@ -460,11 +474,21 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
                     }
                 }
                 Key::ArrowUp | Key::ArrowDown if modifiers == egui::Modifiers::SHIFT && !app.session.prompting() => {
-                    let count = suggestions_in(&app.session, &app.cmd.buffer).len();
+                    let rows = suggestions_in(&app.session, &app.cmd.buffer);
+                    let count = rows.len();
                     if count > 0 {
-                        let index = app.cmd.suggestion_index().unwrap_or(0);
+                        let index = app.cmd.suggestion_index(&rows).unwrap_or(0);
                         let step = if key == Key::ArrowDown { 1 } else { count - 1 };
-                        app.cmd.suggestion = Some((app.cmd.buffer.clone(), (index + step) % count));
+                        let command = &rows[(index + step) % count].id;
+                        app.cmd.suggestion = Some((app.cmd.buffer.clone(), command.clone()));
+                        if app.ui.show_command_line {
+                            ctx.memory_mut(|m| {
+                                m.request_focus_with_filter(
+                                    row_id(command),
+                                    egui::EventFilter { vertical_arrows: true, tab: true, escape: true, ..Default::default() },
+                                )
+                            });
+                        }
                     }
                 }
                 Key::ArrowUp if !modifiers.any() && !app.cmd.history.is_empty() => {
@@ -497,8 +521,15 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
             },
             _ => {}
         }
-        if app.cmd.suggestion_index().is_none() {
+        if app.cmd.selected_command().is_none() {
             app.cmd.suggestion = None;
+            if let Some(id) = previous {
+                ctx.memory_mut(|m| {
+                    if m.has_focus(id) {
+                        m.request_focus(crate::framework::drawing_id());
+                    }
+                });
+            }
         }
         app.cmd.note_typing();
     }
@@ -530,19 +561,18 @@ pub fn submit(app: &mut CadApp) {
             app.cmd.buffer = text;
         }
     }
-    let selected = app.cmd.suggestion_index();
-    app.cmd.suggestion = None;
+    let selected = app.cmd.suggestion.take().filter(|(prefix, _)| prefix == &app.cmd.buffer);
     let mut text = std::mem::take(&mut app.cmd.buffer);
     // Keep the normal alias and unknown-command fallback until the user explicitly chooses a row.
     let mut completion = None;
-    if !app.session.prompting()
-        && !text.trim().is_empty()
-        && let Some(choice) = suggestions_in(&app.session, text.trim()).into_iter().nth(selected.unwrap_or(0))
-    {
-        if selected.is_some() {
-            text = choice.id;
+    if !app.session.prompting() && !text.trim().is_empty() {
+        let rows = suggestions_in(&app.session, text.trim());
+        if let Some((_, command)) = selected
+            && rows.iter().any(|row| row.id == command)
+        {
+            text = command;
         } else {
-            completion = Some(choice.id.to_ascii_lowercase());
+            completion = rows.first().map(|s| s.id.to_ascii_lowercase());
         }
     }
     app.cmd.locked_second = None;
@@ -717,10 +747,11 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui, canvas: Rect) {
             );
             p.rect_filled(lr, 3.0, t.list_bg);
             p.rect_stroke(lr, 3.0, Stroke::new(1.0, t.cmd_border), egui::StrokeKind::Inside);
+            let active = app.cmd.suggestion_index(&sug).unwrap_or(0);
             for (i, s) in sug.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(lr.left(), lr.top() + rh * i as f32), vec2(lr.width(), rh));
-                let resp = ui.interact(r, ui.scope_id().with(("sug", i)), Sense::click());
-                let selected = i == app.cmd.suggestion_index().unwrap_or(0);
+                let resp = ui.interact(r, row_id(&s.id), Sense::click());
+                let selected = i == active;
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), selected, &s.display));
                 if resp.hovered() || selected {
                     p.rect_filled(r.shrink(1.0), 2.0, if resp.hovered() { t.cmd_keyword_hover } else { t.list_row });
@@ -1133,7 +1164,9 @@ mod autocomplete_tests {
         assert_eq!(app.cmd.buffer, "rec");
         let count = suggestions_in(&app.session, "rec").len();
         frame(&mut app, &ctx, vec![key(Key::ArrowUp, M::SHIFT)]);
-        assert_eq!(app.cmd.suggestion_index(), Some(count - 1));
+        let rows = suggestions_in(&app.session, "rec");
+        assert_eq!(app.cmd.suggestion_index(&rows), Some(count - 1));
+        assert!(ctx.memory(|m| m.has_focus(row_id(&rows[count - 1].id))));
         frame(&mut app, &ctx, vec![key(Key::ArrowDown, M::SHIFT), key(Key::ArrowDown, M::SHIFT), key(Key::Tab, M::NONE)]);
         assert_eq!(app.cmd.buffer, "RECOVER");
         assert_eq!(app.cmd.history_pos, Some(1));
@@ -1157,14 +1190,38 @@ mod autocomplete_tests {
     }
 
     #[test]
+    fn alias_edit_keeps_the_focused_command_when_rows_move() {
+        use egui::Modifiers as M;
+        let _guard = crate::aliasdlg::lock_alias_store();
+        let mut app = app();
+        let ctx = keyboard_context(&mut app);
+        app.session.execute("aliasedit", &serde_json::json!({"set":{"reco":"line"}})).unwrap();
+        app.cmd.buffer = "reco".into();
+        frame(&mut app, &ctx, vec![key(Key::ArrowDown, M::SHIFT)]);
+        let before = app.cmd.selected_command().map(str::to_owned);
+        app.session.execute("aliasedit", &serde_json::json!({"set":{"reco":"recover"}})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let rows = suggestions_in(&app.session, "reco");
+        let position = app.cmd.suggestion_index(&rows);
+        let focused = ctx.memory(|m| m.has_focus(row_id("RECOVER")));
+        frame(&mut app, &ctx, vec![key(Key::Tab, M::NONE)]);
+        app.session.execute("aliasedit", &serde_json::json!({"remove":["reco"]})).unwrap();
+        assert_eq!(before.as_deref(), Some("RECOVER"));
+        assert_eq!(position, Some(0));
+        assert!(focused);
+        assert_eq!(app.cmd.buffer, "RECOVER");
+    }
+
+    #[test]
     fn editing_the_prefix_discards_the_selection() {
         use egui::Modifiers as M;
         let mut app = app();
         let ctx = keyboard_context(&mut app);
         app.cmd.buffer = "rec".into();
-        frame(&mut app, &ctx, vec![key(Key::ArrowDown, M::SHIFT), egui::Event::Text("t".into()), key(Key::Backspace, M::NONE)]);
+        frame(&mut app, &ctx, vec![key(Key::ArrowDown, M::SHIFT)]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("t".into()), key(Key::Backspace, M::NONE)]);
         assert_eq!(app.cmd.buffer, "rec");
-        assert_eq!(app.cmd.suggestion_index(), None);
+        assert_eq!(app.cmd.selected_command(), None);
     }
 
     fn app() -> CadApp {
