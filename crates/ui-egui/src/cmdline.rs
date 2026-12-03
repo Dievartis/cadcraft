@@ -959,6 +959,7 @@ mod tests {
         assert_eq!(app.session.current_prompt().map(|p| p.message.clone()).as_deref(), Some("Enter text"));
         assert!(app.session.text_editor().is_none(), "no in-place editor at this prompt");
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let out = frame(&mut app, &ctx, Vec::new());
         // The IME is enabled for the command line while it is collecting text.
         assert!(out.platform_output.ime.is_some());
@@ -991,6 +992,7 @@ mod tests {
         let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
         let keypad = Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut app = CadApp::new(Session::new(), crate::Services::default());
         app.start("text");
         app.session.input(Input::Point(Vec2::new(0.0, 0.0))).unwrap();
@@ -1006,6 +1008,7 @@ mod tests {
     fn a_prompt_that_takes_names_keeps_the_keypad_comma() {
         let keypad = Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut app = CadApp::new(Session::new(), crate::Services::default());
         app.start("-layer");
         app.session.input(Input::Keyword("New".into())).unwrap();
@@ -1022,6 +1025,7 @@ mod tests {
             app.session.echo(format!("line {i}"));
         }
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         frame(&mut app, &ctx, Vec::new());
         frame(&mut app, &ctx, Vec::new());
         let canvas = app.canvas.rect.unwrap_or(Rect::NOTHING);

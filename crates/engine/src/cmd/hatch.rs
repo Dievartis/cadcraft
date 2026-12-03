@@ -5,7 +5,7 @@ mod capture;
 mod patfile;
 pub(super) use edit::{set_pattern, takes_pattern};
 pub(super) use patfile::run_patterns;
-pub use patfile::{PatternChoice, pattern_choices, register_drawing_patterns};
+pub use patfile::{PatternChoice, pattern_choices, pattern_choices_in, register_drawing_patterns};
 
 use cadcraft_color::Color;
 use cadcraft_doc::{Drawing, Entity, EntityKind, Gradient, Handle, Hatch, HatchLoop, Space, entity_bounds};
@@ -322,6 +322,7 @@ pub(crate) fn gradient_name(t: &str) -> Option<&'static str> {
 
 #[derive(Clone)]
 struct HatchSettings {
+    lines: Vec<cadcraft_doc::library::PatternLine>,
     pattern: String,
     scale: f64,
     angle: f64,
@@ -350,6 +351,7 @@ impl HatchSettings {
             centered: bool_or(p, "centered", true),
         });
         HatchSettings {
+            lines: s.doc().ok().and_then(|d| patfile::drawing_lines(d, &pattern)).unwrap_or_else(|| patfile::lines_for(&pattern)),
             pattern,
             scale: f64_or(p, "scale", hdr.1).max(1e-9),
             angle: p.get("angle").and_then(Value::as_f64).map(f64::to_radians).unwrap_or(hdr.2),
@@ -388,12 +390,12 @@ impl HatchSettings {
             elevation: 0.0,
             gradient: self.gradient.clone(),
             background: None,
-            pattern_lines: patfile::lines_for(&self.pattern),
+            pattern_lines: self.lines.clone(),
         })
     }
 }
 
-fn make(s: &mut Session, p: &Value, gradient: bool) -> Result<Value> {
+fn make(s: &mut Session, p: &Value, gradient: bool, loaded: &[String]) -> Result<Value> {
     // A zero or negative pattern scale would be clamped to a near-zero spacing.
     size_param(if gradient { "gradient" } else { "hatch" }, p, "scale", false)?;
     let cmd = if gradient { "gradient" } else { "hatch" };
@@ -406,7 +408,8 @@ fn make(s: &mut Session, p: &Value, gradient: bool) -> Result<Value> {
     if gradient && str_param(p, "name").is_some_and(|t| gradient_name(t).is_none()) {
         return Err(bad(cmd, format!("unknown gradient `name`; use one of {}", GRADIENT_NAMES.join(", "))));
     }
-    let st = HatchSettings::from(s, p, gradient);
+    let mut st = HatchSettings::from(s, p, gradient);
+    if loaded.iter().any(|name|name.eq_ignore_ascii_case(&st.pattern)){st.lines=patfile::lines_for(&st.pattern);}
     // Loops by picked point or selected object: one hatch each when separate.
     let mut groups: Vec<Vec<HatchLoop>> = Vec::new();
     // Internal points and boundary objects can come together (the dialog's Pick points and
@@ -504,18 +507,19 @@ fn add_hatches(s: &mut Session, st: &HatchSettings, groups: Vec<Vec<HatchLoop>>)
 }
 
 fn run_hatch(s: &mut Session, p: &Value) -> Result<Value> {
-    patfile::load_param(p)?;
+    let loaded = patfile::load_param(p)?;
     // Like the prompt: a name without a definition would be drawn as ANSI31.
     if let Some(up) = str_param(p, "pattern").map(str::to_ascii_uppercase)
         && cadcraft_doc::library::pattern(&up).is_none()
         && patfile::user_pattern(&up).is_none()
+        && patfile::drawing_lines(s.doc()?, &up).is_none()
     {
         return Err(bad("hatch", format!("unknown pattern {up}: not built in; load it with patternFile or patternText (a .pat file)")));
     }
-    make(s, p, false)
+    make(s, p, false, &loaded)
 }
 fn run_gradient(s: &mut Session, p: &Value) -> Result<Value> {
-    make(s, p, true)
+    make(s, p, true, &[])
 }
 
 fn boundary_at(s: &mut Session, q: Vec2) -> Result<Vec<Handle>> {
@@ -669,6 +673,7 @@ impl HatchM {
                     None => t.trim().to_ascii_uppercase(),
                 };
                 if pattern_exists(&up) {
+                    self.settings.lines = s.doc().ok().and_then(|d| patfile::drawing_lines(d,&up)).unwrap_or_else(||patfile::lines_for(&up));
                     self.settings.pattern = up.clone();
                     s.doc_mut()?.header.set_str("HPNAME", &up);
                 } else {

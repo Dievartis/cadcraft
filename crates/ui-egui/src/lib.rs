@@ -789,7 +789,17 @@ impl CadApp {
         // The bars as the interface shows them now (a `ui.set` may have just changed one), and any
         // MENUBAR or TOOLBAR request applied at once.
         self.sync_bars();
-        let r = self.session.execute(id, &params).map_err(|e| e.to_string());
+        let r = self.session.execute(id, &params).map_err(|error| match &error {
+            cadcraft_engine::EngineError::BadParams { cmd, msg } if cmd == "hatch.capture" => match msg.as_str() {
+                "Pick two opposite corners for the tile" => crate::tl!("Pick two opposite corners for the tile").to_owned(),
+                "A segment is too small for the tile capture precision." => {
+                    crate::tl!("A segment is too small for the tile capture precision.").to_owned()
+                }
+                "No complete line segments in the selected tile." => crate::tl!("No complete line segments in the selected tile.").to_owned(),
+                _ => error.to_string(),
+            },
+            _ => error.to_string(),
+        });
         self.sync_bars();
         if let Ok(v) = &r
             && let Some(m) = v.get("message").and_then(Value::as_str)
@@ -1317,7 +1327,6 @@ impl CadApp {
     /// the buffer is never injected again; the next batch waits for a real `ui` pass to consume
     /// the previous one.
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        self.before_input(ctx);
         raw.events.append(&mut self.fired_edits);
         capture::note_raw_geometry(self, ctx, raw);
         // The forwarded window's modifiers hold for the frame its keys go in (Shift+Copy is
@@ -1616,6 +1625,7 @@ mod tests {
         let mut a = app();
         a.session.new_drawing(false);
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         frame(&mut a, &ctx, None);
         assert_eq!(a.fonts_names.map(|f| f.0), Some(theme::Scripts::NONE), "English interface, Latin names");
         let rename = |a: &mut CadApp, name: &str| {
@@ -1689,6 +1699,7 @@ mod tests {
         start(&mut single);
         start(&mut twice);
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         frame(&mut single, &ctx, None);
         two_pass_frame(&mut twice, &ctx);
         let counter = |app: &CadApp| match app.session.lisp_var("CC-TWO") {
@@ -1712,6 +1723,7 @@ mod tests {
         let (request, reply) = ControlRequest::new("engine.execute", json!({ "command": "line", "params": { "points": [[0.0, 0.0], [10.0, 0.0]] } }));
         tx.send(request).expect("the request is queued");
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         two_pass_frame(&mut app, &ctx);
         let entities = app.session.doc().map(cadcraft_doc::Drawing::entity_count).unwrap_or_default();
         assert_eq!(entities, 1, "one command ran once, in the first pass");
@@ -1724,6 +1736,7 @@ mod tests {
     fn hidden_logic_does_not_run_frame_only_work() {
         let mut a = app();
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         // A logic-only call (what eframe runs for a hidden window) reports pass index zero too.
         a.logic(&ctx);
         assert_eq!(a.ui_frames, 0, "no real Ui callback ran");
@@ -1740,6 +1753,7 @@ mod tests {
 
         let mut a = CadApp::new(Session::new(), Services::default());
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let started = a
             .session
             .lisp_eval("(setq cc-hidden 0) (while (< cc-hidden 400000) (setq cc-hidden (1+ cc-hidden)))", false, false, Vec::new())
@@ -1763,6 +1777,7 @@ mod tests {
     fn one_synthetic_batch_waits_for_a_real_ui_pass() {
         let mut a = app();
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         a.synthetic.push(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         let mut first = egui::RawInput::default();
         a.raw_input_hook(&ctx, &mut first);
@@ -1798,6 +1813,7 @@ mod tests {
         assert_eq!(b.ui.theme, ThemePref::Light, "bad prefs are ignored");
         // A fixed choice ignores the OS; the tokens and egui follow the choice.
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         frame(&mut b, &ctx, Some(egui::Theme::Dark));
         assert_eq!(Tokens::get(), Tokens::LIGHT);
         assert_eq!(ctx.theme(), egui::Theme::Light);
@@ -1815,6 +1831,7 @@ mod tests {
         let mut a = app();
         a.start("ui.theme.system");
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         frame(&mut a, &ctx, Some(egui::Theme::Light));
         assert_eq!(Tokens::get(), Tokens::LIGHT);
         assert_eq!(ctx.theme(), egui::Theme::Light);
@@ -1833,6 +1850,7 @@ mod tests {
         let mut a = app();
         a.start("ui.theme.system");
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         frame(&mut a, &ctx, Some(egui::Theme::Light));
         // A concrete Light would pin the native window appearance and hide later OS changes.
         assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::System);

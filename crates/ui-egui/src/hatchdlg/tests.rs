@@ -159,6 +159,7 @@ fn escape_closes_the_dialog_as_cancel_does() {
     let (mut app, _) = app_with_rect();
     open_create(&mut app, false);
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let mut open = true;
     let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     let mut out = ctx.run_ui(egui::RawInput { events: vec![esc], ..Default::default() }, |ui| dialog(&mut app, ui.ctx(), &mut open));
@@ -347,6 +348,7 @@ fn picks_merge_into_the_state() {
 
 fn frames(app: &mut CadApp) -> egui::Context {
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     app.logic(&ctx);
     let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() };
     // Enough frames for a window that grows each frame to show it.
@@ -671,7 +673,7 @@ fn gallery_filters_by_description_and_selects_the_pattern_in_list_view() {
     session.execute("hatch.patterns", &json!({"text":"*GALLERY_TEST, Quarry sample\n0,0,0,0,1\n"})).unwrap();
     let mut h = Harness::builder().with_size(egui::vec2(360., 420.)).build_ui_state(
         |ui, selected: &mut String| {
-            if let Some(name) = crate::palettes::patterns::manager(ui, selected) {
+            if let Some(name) = crate::palettes::patterns::manager(ui, selected, &cadcraft_engine::pattern_choices()) {
                 *selected = name;
             }
         },
@@ -691,4 +693,85 @@ fn gallery_filters_by_description_and_selects_the_pattern_in_list_view() {
     h.get_by_label("GALLERY_TEST").click();
     h.run_steps(3);
     assert_eq!(h.state(), "GALLERY_TEST");
+}
+
+#[test]
+fn same_name_in_two_drawings_uses_the_active_drawings_geometry() {
+    let name = "SHARED_DXF_NAME_TEST";
+    let make = |spacing| {
+        let (mut app, boundary) = app_with_rect();
+        app.run("hatch", json!({"handles":[boundary.hex()],"pattern":name,"patternText":format!("*{name}, local\n0,0,0,0,{spacing}\n")})).unwrap();
+        let reopened = cadcraft_io::read_dxf(cadcraft_io::write_dxf(app.session.doc().unwrap()).as_bytes()).unwrap();
+        app.session.open_drawing(reopened, "Reopened", None);
+        (app, boundary, spacing)
+    };
+    let first = make(3);
+    let second = make(7);
+    for (mut app, boundary, spacing) in [first, second] {
+        open_create(&mut app, false);
+        let st = app.hatch_dlg.as_mut().unwrap();
+        let choice = st.choices.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(choice.lines[0].delta.1, f64::from(spacing));
+        st.fill.pattern = name.into();
+        st.handles.push(boundary);
+        assert!(ok(&mut app));
+        let drawing = app.session.doc().unwrap();
+        let hatches: Vec<_> = drawing
+            .model
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EntityKind::Hatch(h) => Some(h),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hatches.len(), 2);
+        assert!(hatches.iter().all(|h| h.pattern_lines[0].delta.1 == f64::from(spacing)));
+    }
+}
+
+#[test]
+fn aligned_sparse_marks_still_get_a_visible_swatch() {
+    let family = cadcraft_doc::library::PatternLine { angle: 0., origin: (70., 0.), delta: (100., 1.), dashes: vec![1., -99.] };
+    assert!(!cadcraft_render::pattern_swatch(&[family], 1.).is_empty());
+}
+
+#[test]
+fn capture_refuses_a_polyline_with_a_segment_lost_to_rounding() {
+    use cadcraft_doc::{Common, LwPolyline};
+    use cadcraft_geom::PolyVertex;
+    let mut app = CadApp::new(Session::new(), Services::default());
+    let vertices = [Vec2::new(1., 1.), Vec2::new(1.001, 1.), Vec2::new(8., 6.)].into_iter().map(PolyVertex::new).collect();
+    let poly = LwPolyline { vertices, closed: false, const_width: 0., elevation: 0., plinegen: false };
+    app.session.doc_mut().unwrap().add(&Space::Model, Common::default(), EntityKind::LwPolyline(poly)).unwrap();
+    assert_eq!(
+        capture_draft(&mut app, Vec2::ZERO, Vec2::new(10., 10.)).unwrap_err(),
+        crate::tl!("A segment is too small for the tile capture precision.")
+    );
+}
+
+#[test]
+fn applying_a_just_saved_pattern_uses_its_new_spacing() {
+    let (mut app, boundary) = app_with_rect();
+    let name = "SAVED_OVER_EMBEDDED_TEST";
+    let old = app.run("hatch", json!({"handles":[boundary.hex()], "pattern":name, "patternText":format!("*{name}, old\n0,0,0,0,3\n")})).unwrap();
+    let old = Handle::parse_hex(old["handle"].as_str().unwrap()).unwrap();
+    open_create(&mut app, false);
+    let st = app.hatch_dlg.as_mut().unwrap();
+    st.handles.push(boundary);
+    st.custom = Some(CustomPattern { name: name.into(), families: vec![PatternFamily { spacing: 7., ..Default::default() }] });
+    save_pattern(&mut app);
+    assert!(app.hatch_dlg.as_ref().unwrap().custom.is_none());
+    assert!(ok(&mut app));
+    let drawing = app.session.doc().unwrap();
+    let hatches: Vec<_> = drawing
+        .model
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntityKind::Hatch(h) if h.pattern == name => Some((e.handle, h.pattern_lines[0].delta.1)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hatches.len(), 2);
+    assert!(hatches.contains(&(old, 3.)));
+    assert!(hatches.iter().any(|(handle, spacing)| *handle != old && *spacing == 7.));
 }

@@ -46,8 +46,10 @@ pub struct Fill {
 /// The dialog while open (and while a pick it started runs).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HatchDlgState {
+    choices: Vec<cadcraft_engine::PatternChoice>,
     pub fill: Fill,
     custom: Option<CustomPattern>,
+    saved_source: Option<String>,
     /// The fill as the dialog opened: edit mode sends only what changed.
     pub opened: Fill,
     /// The hatches being edited; empty in create mode.
@@ -115,7 +117,8 @@ impl Default for CustomPattern {
 impl CustomPattern {
     fn encode(&self) -> Option<(String, String)> {
         let name = self.name.trim().to_ascii_uppercase();
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || cadcraft_doc::library::is_reserved_pattern_name(&name) {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') || cadcraft_doc::library::is_reserved_pattern_name(&name)
+        {
             return None;
         }
         let mut text = format!("*{name}, Custom pattern\n");
@@ -168,9 +171,11 @@ pub fn create_state(d: &Drawing, uid: u64, gradient: bool) -> HatchDlgState {
         style: u8::try_from(h.i64("HPISLANDDETECTION", 0).clamp(0, 2)).unwrap_or(0),
     };
     HatchDlgState {
+        choices: cadcraft_engine::pattern_choices_in(d),
         opened: fill.clone(),
         fill,
         custom: None,
+        saved_source: None,
         edit: Vec::new(),
         separate: h.i64("HPSEPARATE", 0) != 0,
         points: Vec::new(),
@@ -268,6 +273,9 @@ pub fn ok_call(st: &HatchDlgState) -> Option<(&'static str, Value)> {
                 p.insert("patternText".into(), json!(text));
                 name
             } else {
+                if let Some(text) = &st.saved_source {
+                    p.insert("patternText".into(), json!(text));
+                }
                 f.pattern.clone()
             };
             p.insert("pattern".into(), json!(pattern));
@@ -508,8 +516,12 @@ fn save_pattern(app: &mut CadApp) {
     let Some(st) = app.hatch_dlg.as_mut() else { return };
     match result {
         Ok(value) if value["added"].as_array().is_some_and(|a| a.iter().any(|n| n.as_str() == Some(&name))) => {
+            st.saved_source = Some(text.clone());
             app.ui.hatch_patterns.insert(name.clone(), text);
             st.fill.pattern = name;
+            if let Ok(d) = app.session.doc() {
+                st.choices = cadcraft_engine::pattern_choices_in(d);
+            }
             st.custom = None;
             st.error = None;
         }
@@ -567,12 +579,12 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     };
     let title = if st.edit.is_empty() { crate::tl!("Hatch and Gradient") } else { crate::tl!("Hatch Edit") };
     // Esc cancels, as the Cancel button does.
-    let mut action = if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { Action::Cancel } else { Action::None };
+    let mut action = if crate::framework::escape_pressed(ctx) { Action::Cancel } else { Action::None };
     egui::Window::new(title).id(egui::Id::unique("hatch_dialog")).open(open).collapsible(false).resizable(false).show(ctx, |ui| {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(340.0);
-                fill_ui(ui, &mut st.fill, &mut action);
+                fill_ui(ui, &mut st.fill, &st.choices, &mut st.saved_source, &mut action);
                 if st.edit.is_empty() && !st.fill.gradient {
                     custom_pattern_ui(ui, &mut st.custom, &mut st.capture_tile, &mut action);
                 }
@@ -676,7 +688,7 @@ fn custom_pattern_ui(ui: &mut egui::Ui, custom: &mut Option<CustomPattern>, capt
 }
 
 /// Pattern/gradient fill selector and its controls; an origin pick is reported through `action`.
-fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, action: &mut Action) {
+fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, choices: &[cadcraft_engine::PatternChoice], saved_source: &mut Option<String>, action: &mut Action) {
     ui.horizontal(|ui| {
         ui.selectable_value(&mut f.gradient, false, crate::tl!("Pattern"));
         ui.selectable_value(&mut f.gradient, true, crate::tl!("Gradient"));
@@ -712,7 +724,8 @@ fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, action: &mut Action) {
             ui.end_row();
         });
     } else {
-        if let Some(name) = crate::palettes::patterns::manager(ui, &f.pattern) {
+        if let Some(name) = crate::palettes::patterns::manager(ui, &f.pattern, choices) {
+            *saved_source = None;
             f.pattern = name;
         }
         egui::Grid::new("hatch_pattern").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {

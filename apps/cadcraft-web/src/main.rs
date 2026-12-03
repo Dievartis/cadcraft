@@ -58,7 +58,8 @@ mod web {
         /// Forward raw input to the web `CadApp` and capture Tab at the command line.
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
             self.0.touch_hook(ctx, raw);
-            self.0.raw_input_hook(ctx, raw);
+            self.0.before_input(ctx);
+        self.0.raw_input_hook(ctx, raw);
             cadcraft_ui_egui::cmdline::capture_tab(ctx, raw);
         }
         /// Preferences and validated panel placement survive reloads; egui memory is not kept.

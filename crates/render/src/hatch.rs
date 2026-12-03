@@ -514,15 +514,22 @@ const SWATCH_ZOOMS: usize = 6;
 /// hold more than [`MAX_SWATCH_RUNS`] runs zooms in to [`ZOOMED_SWATCH_RUNS`] or fewer, so every
 /// family shows at a readable size. Empty for a pattern with no lines (SOLID).
 pub fn pattern_swatch(lines: &[PatternLine], side: f64) -> Vec<Vec<Vec2>> {
-    let repeat = lines.iter().map(|l| {
-        let spacing = l.delta.1.abs();
-        let period = l.dashes.iter().map(|d| d.abs()).sum::<f64>();
-        if l.delta.0 != 0. && matches!(l.dashes.as_slice(), [ink, gap] if *ink > 0. && -*gap > 32. * spacing) {
-            (period * spacing).sqrt()
-        } else {
-            spacing.max(period)
-        }
-    }).filter(|r| r.is_finite()).fold(0.0, f64::max);
+    let estimate = |sparse: bool| {
+        lines
+            .iter()
+            .map(|l| {
+                let spacing = l.delta.1.abs();
+                let period = l.dashes.iter().map(|d| d.abs()).sum::<f64>();
+                if sparse && l.delta.0 != 0. && matches!(l.dashes.as_slice(), [ink, gap] if *ink > 0. && -*gap > 32. * spacing) {
+                    (period * spacing).sqrt()
+                } else {
+                    spacing.max(period)
+                }
+            })
+            .filter(|r| r.is_finite())
+            .fold(0.0, f64::max)
+    };
+    let repeat = estimate(true);
     if !side.is_finite() || side <= 0.0 || repeat < 1e-9 {
         return Vec::new();
     }
@@ -543,14 +550,15 @@ pub fn pattern_swatch(lines: &[PatternLine], side: f64) -> Vec<Vec<Vec2>> {
     let square = vec![Vec2::new(0.0, 0.0), Vec2::new(side, 0.0), Vec2::new(side, side), Vec2::new(0.0, side)];
     // The generator stops at the swatch's own limits, so a compact pattern is never made in full
     // (about a million runs) to keep a few thousand.
-    let mut runs = pattern_lines_within(&Drawing::default(), &h, std::slice::from_ref(&square), 0.0, None, None, MAX_SWATCH_RUNS, MAX_SWATCH_WORK);
-    let target = if runs.len() >= MAX_SWATCH_RUNS { ZOOMED_SWATCH_RUNS } else { MAX_SWATCH_RUNS };
-    for _ in 0..SWATCH_ZOOMS {
-        if runs.len() < target {
-            break;
+    let loops = [square];
+    let render = |h: &Hatch| pattern_lines_within(&Drawing::default(), h, &loops, 0.0, None, None, MAX_SWATCH_RUNS, MAX_SWATCH_WORK);
+    let mut runs = render(&h);
+    if runs.is_empty() {
+        let full = estimate(false);
+        if full > repeat {
+            h.scale = side / (SWATCH_REPEATS * full);
+            runs = render(&h);
         }
-        h.scale *= 2.0;
-        runs = pattern_lines_within(&Drawing::default(), &h, std::slice::from_ref(&square), 0.0, None, None, MAX_SWATCH_RUNS, MAX_SWATCH_WORK);
     }
     runs.truncate(MAX_SWATCH_RUNS);
     runs.shrink_to_fit();
