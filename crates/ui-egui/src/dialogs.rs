@@ -430,7 +430,7 @@ fn about(ctx: &egui::Context, open: &mut bool) {
                 _ => {
                     ui.heading(crate::tl!("CADCraft"));
                     ui.label(crate::tf!("Version {version}", version = crate::version_text()));
-                    ui.label(crate::tf!("Dievartis fork: {version}", version = "0.11"));
+                    ui.label(crate::tf!("Dievartis fork: {version}", version = "0.12"));
                     ui.label(crate::tl!("Computer-aided design and drafting: an open-source, clean-room CAD application written in pure Rust."));
                     ui.add_space(6.0);
                     ui.label(RichText::new(crate::tl!("One of the Crafting Apps by the ArtCraft team and community.")).color(t.text_dim));

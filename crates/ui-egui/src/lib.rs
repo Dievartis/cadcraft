@@ -40,6 +40,7 @@ pub mod credits;
 pub mod ctrldlg;
 pub mod dialogs;
 pub mod docking;
+pub mod framework;
 mod drawing_fonts;
 pub mod elecdlg;
 pub mod fault;
@@ -382,7 +383,9 @@ pub struct CadApp {
     restore_modifiers: Option<egui::Modifiers>,
     /// A panel opened from a menu or command, whose floating window comes to the front on the
     /// next frame (craft-ui's `DockArea::raise_panel`).
-    pub raise_panel: Option<docking::Panel>,
+    pub dock: docking::LiveDock,
+    framework_host: std::sync::Arc<craft_host::Host>,
+    fired_edits: Vec<egui::Event>,
     /// One synthetic batch has been put into `RawInput` and is waiting for a real `App::ui` call.
     synthetic_injected: bool,
     /// Counts settled UI passes (one per painted frame; never hidden logic-only ticks or
@@ -563,7 +566,9 @@ impl CadApp {
             forwarded: Vec::new(),
             forwarded_modifiers: None,
             restore_modifiers: None,
-            raise_panel: None,
+            dock: Default::default(),
+            framework_host: framework::host(),
+            fired_edits: vec![],
             synthetic_injected: false,
             ui_frames: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1312,6 +1317,8 @@ impl CadApp {
     /// the buffer is never injected again; the next batch waits for a real `ui` pass to consume
     /// the previous one.
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.before_input(ctx);
+        raw.events.append(&mut self.fired_edits);
         capture::note_raw_geometry(self, ctx, raw);
         // The forwarded window's modifiers hold for the frame its keys go in (Shift+Copy is
         // COPYBASE); the next frame puts the main window's back, before its own changes.

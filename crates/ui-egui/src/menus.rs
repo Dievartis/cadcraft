@@ -930,7 +930,7 @@ pub fn activate(app: &mut CadApp, id: &str) {
         run_transparent(app, id);
         return;
     }
-    if id == "xref" && app.ui.docking.layout.contains(&crate::docking::Panel::ExternalRefs) {
+    if id == "xref" && app.ui.docking.layout().contains(&crate::docking::Panel::ExternalRefs) {
         if let Err(e) = crate::xrefs::close_palette(app) {
             app.set_status(e);
         }
@@ -1073,7 +1073,7 @@ pub fn shortcuts(app: &mut CadApp, ctx: &egui::Context) {
     if pairs.iter().any(|(s, id)| *s == quickcalc && id == "ui.toggle.quickcalc") && ctx.input_mut(|i| i.consume_shortcut(&quickcalc)) {
         run_transparent(app, "ui.toggle.quickcalc");
     }
-    if ctx.egui_wants_keyboard_input() {
+    if crate::framework::widget_has_keyboard(ctx) {
         return;
     }
     // Cmd/Ctrl+C, X and V arrive as clipboard events, not key presses.
@@ -1297,7 +1297,7 @@ mod reference_order_tests {
         let insert = tree(&app).into_iter().find(|(m, _)| m == "Insert").map(|(_, e)| e).unwrap_or_default();
         assert!(insert.iter().any(|e| matches!(e, Entry::Item { id, .. } if id == "image")));
         super::activate(&mut app, "image");
-        assert!(app.ui.docking.layout.contains(&crate::docking::Panel::Images));
+        assert!(app.ui.docking.layout().contains(&crate::docking::Panel::Images));
     }
 }
 

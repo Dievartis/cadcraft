@@ -36,12 +36,12 @@ fn menu_items_open_their_dialogs() {
     app.ui.dialog = None;
     menus::activate(&mut app, "style");
     assert!(app.ui.dialog.is_none(), "the retained text-style manager remains dockable");
-    assert!(app.ui.docking.layout.contains(&cadcraft_ui_egui::docking::Panel::TextStyles));
+    assert!(app.ui.docking.layout().contains(&cadcraft_ui_egui::docking::Panel::TextStyles));
     for typed in ["style", "ST"] {
         app.ui.dialog = None;
         assert!(app.cmdline(typed).is_none(), "bare {typed} is not an error");
         assert!(app.ui.dialog.is_none(), "{typed} uses the dockable manager");
-        assert!(app.ui.docking.layout.contains(&cadcraft_ui_egui::docking::Panel::TextStyles));
+        assert!(app.ui.docking.layout().contains(&cadcraft_ui_egui::docking::Panel::TextStyles));
     }
     for typed in ["dimstyle", "D", "DST", "DDIM"] {
         app.ui.dialog = None;

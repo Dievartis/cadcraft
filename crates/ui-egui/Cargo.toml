@@ -10,6 +10,13 @@ rust-version = "1.95"
 workspace = true
 
 [dependencies]
+dock-ui = { package = "craft-ui", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+dock-contract = { package = "craft-ui-contract", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+dock-window = { package = "craft-window", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+dock-theme = { package = "craft-theme", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+craft-host = { package = "craft-host", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+craft-behavior = { package = "craft-behavior", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+dock-keymap = { package = "craft-keymap", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 craft-ui = { workspace = true }
 cadcraft-geom = { workspace = true }
 cadcraft-hvac = { workspace = true }

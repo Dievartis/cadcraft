@@ -397,3 +397,6 @@ mod tests {
         assert!(pattern_for(&Drawing::new_metric(), "NOPE").is_none());
     }
 }
+
+/// Names reserved by the standard library and the native user-defined hatch.
+pub fn is_reserved_pattern_name(name:&str)->bool {name.eq_ignore_ascii_case("_USER") || pattern(name).is_some()}

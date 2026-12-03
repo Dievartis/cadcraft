@@ -352,6 +352,7 @@ pub const NO_FILES: &[&str] = &[
     "region",
     "hatchedit",
     "hatchgenerateboundary",
+    "hatch.capture",
     "hatchpick",
     "overkill",
     "block",

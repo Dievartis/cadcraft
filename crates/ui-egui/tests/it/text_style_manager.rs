@@ -14,15 +14,15 @@ fn text_style_manager_routes_without_replacing_the_other_managers() {
         assert!(app.ui.dialog.is_none());
     }
     for panel in [Panel::TextStyles, Panel::PlotStyles] {
-        assert!(app.ui.docking.layout.contains(&panel));
+        assert!(app.ui.docking.layout().contains(&panel));
     }
     app.run("ui.dock.reset", json!({})).unwrap();
     menus::activate(&mut app, "style");
-    assert!(app.ui.docking.layout.contains(&Panel::TextStyles));
+    assert!(app.ui.docking.layout().contains(&Panel::TextStyles));
     app.run("ui.dock.reset", json!({})).unwrap();
     app.run("style", json!({"name": "Programmatic", "font": "Arial", "current": false})).unwrap();
     assert!(app.session.doc().unwrap().text_style("Programmatic").is_some());
-    assert!(!app.ui.docking.layout.contains(&Panel::TextStyles));
+    assert!(!app.ui.docking.layout().contains(&Panel::TextStyles));
     let saved = serde_json::to_value(Panel::TextStyles).unwrap();
     assert_eq!(saved, json!("textStyles"));
     assert_eq!(serde_json::from_value::<Panel>(saved).unwrap(), Panel::TextStyles);
@@ -33,7 +33,7 @@ fn text_style_manager_survives_drawing_and_workspace_reload() {
     let mut app = CadApp::new(Session::new(), Services::default());
     app.cmdline("STYLE");
     app.cmdline("DIMSTYLE");
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(cadcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1400.0, 900.0)).build_ui_state(
         |ui, app: &mut CadApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -46,13 +46,13 @@ fn text_style_manager_survives_drawing_and_workspace_reload() {
     let saved = serde_json::to_value(&h.state().ui).unwrap();
     h.state_mut().ui = serde_json::from_value(saved).unwrap();
     h.run_steps(3);
-    assert!(h.state().ui.docking.layout.contains(&Panel::TextStyles));
+    assert!(h.state().ui.docking.layout().contains(&Panel::TextStyles));
     assert_eq!(h.state().ui.dialog.as_deref(), Some("dimstyle"));
 }
 
 fn manager() -> Harness<'static, CadApp> {
     let app = CadApp::new(Session::new(), Services::default());
-    let builder = Harness::builder().with_size(egui::vec2(900.0, 800.0));
+    let builder = Harness::builder().with_context_setup(cadcraft_ui_egui::framework::install_headless).with_size(egui::vec2(900.0, 800.0));
     let builder = if std::env::var_os("CADCRAFT_TEXT_STYLE_SCREENSHOT").is_some() { builder.wgpu() } else { builder };
     let mut h = builder.build_ui_state(
         |ui, app: &mut CadApp| {

@@ -189,7 +189,8 @@ impl eframe::App for App {
         self.cad.raw_input_hook(ctx, raw);
         cadcraft_ui_egui::cmdline::capture_tab(ctx, raw);
     }
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        cadcraft_ui_egui::framework::before_ui(ui.ctx(), frame);
         self.cad.canvas.hide_system_cursor = false;
         self.cad.guarded_ui(ui);
         #[cfg(target_os = "macos")]
@@ -558,6 +559,7 @@ fn main() -> eframe::Result {
         "CADCraft",
         options,
         Box::new(move |cc| {
+            cadcraft_ui_egui::framework::install(&cc.egui_ctx, false, None)?;
             let mut app = CadApp::new(Session::empty(), services());
             if let Some((url, token, doc)) = collab.clone() {
                 // A shared session's drawing comes from the server; a local empty drawing gives the
