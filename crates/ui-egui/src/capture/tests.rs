@@ -52,8 +52,9 @@ fn ui_frame(app: &mut CadApp, ctx: &egui::Context) -> egui::FullOutput {
 
 /// Run one real `logic` + `ui` pass at the requested size and drop texture deltas, yielding the frame's output.
 fn ui_frame_sized(app: &mut CadApp, ctx: &egui::Context, width: f32, height: f32) -> egui::FullOutput {
-    let raw = raw(width, height);
-    note_raw_geometry(app, ctx, &raw);
+    let mut raw = raw(width, height);
+    app.raw_input_hook(ctx, &mut raw);
+    app.before_input(ctx);
     let mut out = ctx.run_ui(raw, |ui| {
         app.logic(ui.ctx());
         app.ui(ui);

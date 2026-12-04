@@ -39,7 +39,19 @@ pub enum Panel {
 
 impl Panel {
     pub const ALL: &[Self] = &[Self::Canvas, Self::ToolSets, Self::Layers, Self::Properties, Self::ExternalRefs];
-    const EVERY: [Self; 11] = [Self::Canvas, Self::ToolSets, Self::QuickCalc, Self::Layers, Self::Properties, Self::ExternalRefs, Self::Blocks, Self::PlotStyles, Self::DimStyles, Self::TextStyles, Self::Images];
+    const EVERY: [Self; 11] = [
+        Self::Canvas,
+        Self::ToolSets,
+        Self::QuickCalc,
+        Self::Layers,
+        Self::Properties,
+        Self::ExternalRefs,
+        Self::Blocks,
+        Self::PlotStyles,
+        Self::DimStyles,
+        Self::TextStyles,
+        Self::Images,
+    ];
     pub fn id(self) -> &'static str {
         match self {
             Self::Canvas => "canvas",
@@ -176,7 +188,9 @@ fn home_anchor(layout: &Layout<Panel>, panel: Panel) -> Option<(Panel, bool)> {
         Panel::Layers => &[(Panel::Properties, false), (Panel::ExternalRefs, false)],
         Panel::Properties => &[(Panel::Layers, true), (Panel::ExternalRefs, false)],
         Panel::ExternalRefs => &[(Panel::Properties, true), (Panel::Layers, true)],
-        Panel::QuickCalc | Panel::PlotStyles | Panel::DimStyles | Panel::TextStyles | Panel::Images => &[(Panel::ExternalRefs, true), (Panel::Properties, true), (Panel::Layers, true)],
+        Panel::QuickCalc | Panel::PlotStyles | Panel::DimStyles | Panel::TextStyles | Panel::Images => {
+            &[(Panel::ExternalRefs, true), (Panel::Properties, true), (Panel::Layers, true)]
+        }
         Panel::Blocks => &[(Panel::QuickCalc, true), (Panel::ExternalRefs, true), (Panel::Properties, true), (Panel::Layers, true)],
     };
     if let Some(found) = neighbours.iter().copied().find(|(neighbour, _)| docked(layout, *neighbour)) {
@@ -729,7 +743,7 @@ impl DockPanels<Panel> for Panels<'_> {
         let viewport = ui.ctx().viewport_id();
         if viewport != egui::ViewportId::ROOT {
             self.focused_windows.retain(|window| *window != viewport);
-            if ui.memory(|memory| memory.focused().is_some()) {
+            if crate::framework::widget_has_keyboard(ui.ctx()) {
                 self.focused_windows.push(viewport);
             }
         }

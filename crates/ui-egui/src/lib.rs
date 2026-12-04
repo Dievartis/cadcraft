@@ -22,8 +22,8 @@ pub mod animation;
 pub mod attedit;
 pub mod autosave;
 pub mod bedit;
-pub mod bparameter;
 pub mod blookup;
+pub mod bparameter;
 pub mod bvstate;
 pub mod canvas;
 pub mod capture;
@@ -40,10 +40,10 @@ pub mod credits;
 pub mod ctrldlg;
 pub mod dialogs;
 pub mod docking;
-pub mod framework;
 mod drawing_fonts;
 pub mod elecdlg;
 pub mod fault;
+pub mod framework;
 pub mod partlibdlg;
 pub mod takeoffdlg;
 pub mod titleblockdlg;
@@ -51,12 +51,12 @@ pub mod wallstyledlg;
 // The Find and Replace window behind the FIND command.
 pub mod finddlg;
 pub mod hatchdlg;
-mod renamedlg;
 mod line_editor;
 mod mtext_editor;
 mod panel_state;
 /// The PDF Underlay dialog.
 mod pdfattach_dlg;
+mod renamedlg;
 pub mod spacemouse;
 pub mod switch;
 // The Edit Text window, opened from the shortcut menu's Edit Text entry.
@@ -410,7 +410,6 @@ pub struct CadApp {
     /// Whether egui was last told to animate (`None` until the first frame).
     shown_animations: Option<bool>,
     /// The interface scale last handed to egui (`None` until the first frame).
-    shown_interface_scale: Option<f32>,
     pub frame_ms: f64,
     pub quit_requested: bool,
     /// The app may close although drawings have unsaved changes (they were dealt with, or the
@@ -580,7 +579,6 @@ impl CadApp {
             shown_theme: None,
             shown_follows_system: false,
             shown_animations: None,
-            shown_interface_scale: None,
             frame_ms: 0.0,
             quit_requested: false,
             quit_confirmed: false,
@@ -855,7 +853,8 @@ impl CadApp {
             let name = cadcraft_engine::keyboard::latin_keys(first)
                 .filter(|_| !self.session.greek_word_is_a_command(first))
                 .unwrap_or_else(|| first.to_ascii_lowercase());
-            if !first.is_empty() && !json_form && menus::run_ui_command(self, &name, &Value::Null).is_some() {
+            let rename_with_inputs = text.split_whitespace().nth(1).is_some() && matches!(name.as_str(), "rename" | "ren");
+            if !first.is_empty() && !json_form && !rename_with_inputs && menus::run_ui_command(self, &name, &Value::Null).is_some() {
                 return None;
             }
         }
@@ -1256,11 +1255,6 @@ impl CadApp {
         if self.restore_modifiers.is_some() {
             ctx.request_repaint();
         }
-        // Closing the window with unsaved changes asks first. `run_logic` refreshes viewport
-        // close/focus state, so this must also work while hidden.
-        if ctx.input(|i| i.viewport().close_requested()) && self.request_quit() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
         // A long AutoLISP routine runs one bounded slice per frame, including hidden web/native
         // ticks; it must not depend on a paint or `RequestPaintWhileHidden`.
         self.session.lisp_tick();
@@ -1434,13 +1428,6 @@ impl CadApp {
         }
         if !animate {
             animation::unsmooth_scroll(ctx);
-        }
-        // Applied only when the saved scale changes, so egui's own keyboard zoom keeps working
-        // within a session (and is never saved).
-        let scale = self.options.interface_scale;
-        if self.shown_interface_scale != Some(scale) {
-            ctx.set_zoom_factor(scale);
-            self.shown_interface_scale = Some(scale);
         }
         // Wait for the frame cap on a painted pass, where a wait cannot delay a hidden tick.
         #[cfg(not(target_arch = "wasm32"))]

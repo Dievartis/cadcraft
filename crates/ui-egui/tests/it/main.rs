@@ -23,7 +23,6 @@ mod instant_modals;
 mod layer_manager_tools;
 mod lisp_files;
 mod measure_distance_snapping;
-mod measure_dropdown;
 mod menubar_hover;
 mod middle_click_paste;
 mod moving_clicks;

@@ -264,7 +264,12 @@ fn toolbar(ui: &mut egui::Ui, st: &mut State, base_h: f64) {
                     change(st, |c| c.font = None);
                     refocus = true;
                 }
-                for fam in FAMILIES.iter().map(ToString::to_string).chain(cur.font.clone().filter(|f| !FAMILIES.contains(&f.as_str()))).filter(|f| *f != inherited) {
+                for fam in FAMILIES
+                    .iter()
+                    .map(ToString::to_string)
+                    .chain(cur.font.clone().filter(|f| !FAMILIES.contains(&f.as_str())))
+                    .filter(|f| *f != inherited)
+                {
                     if ui.selectable_label(shown == fam, &fam).clicked() {
                         change(st, |c| c.font = Some(fam.clone()));
                         refocus = true;

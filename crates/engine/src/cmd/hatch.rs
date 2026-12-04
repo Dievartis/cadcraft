@@ -409,7 +409,9 @@ fn make(s: &mut Session, p: &Value, gradient: bool, loaded: &[String]) -> Result
         return Err(bad(cmd, format!("unknown gradient `name`; use one of {}", GRADIENT_NAMES.join(", "))));
     }
     let mut st = HatchSettings::from(s, p, gradient);
-    if loaded.iter().any(|name|name.eq_ignore_ascii_case(&st.pattern)){st.lines=patfile::lines_for(&st.pattern);}
+    if loaded.iter().any(|name| name.eq_ignore_ascii_case(&st.pattern)) {
+        st.lines = patfile::lines_for(&st.pattern);
+    }
     // Loops by picked point or selected object: one hatch each when separate.
     let mut groups: Vec<Vec<HatchLoop>> = Vec::new();
     // Internal points and boundary objects can come together (the dialog's Pick points and
@@ -673,7 +675,7 @@ impl HatchM {
                     None => t.trim().to_ascii_uppercase(),
                 };
                 if pattern_exists(&up) {
-                    self.settings.lines = s.doc().ok().and_then(|d| patfile::drawing_lines(d,&up)).unwrap_or_else(||patfile::lines_for(&up));
+                    self.settings.lines = s.doc().ok().and_then(|d| patfile::drawing_lines(d, &up)).unwrap_or_else(|| patfile::lines_for(&up));
                     self.settings.pattern = up.clone();
                     s.doc_mut()?.header.set_str("HPNAME", &up);
                 } else {

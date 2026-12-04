@@ -1025,8 +1025,12 @@ fn current_properties(app: &mut CadApp, ui: &mut egui::Ui) {
     if let Some((c, p)) = block_edit_rows(app, d, ui) {
         act(c, p);
     }
-    let current_color = h.get("CECOLOR_RGB").and_then(|value| value.as_i64()).and_then(|value| u32::try_from(value).ok())
-        .map(|rgb| Color::True(Rgb::from_u32(rgb))).unwrap_or_else(|| Color::from_aci(h.i64("CECOLOR", 256) as i16));
+    let current_color = h
+        .get("CECOLOR_RGB")
+        .and_then(|value| value.as_i64())
+        .and_then(|value| u32::try_from(value).ok())
+        .map(|rgb| Color::True(Rgb::from_u32(rgb)))
+        .unwrap_or_else(|| Color::from_aci(h.i64("CECOLOR", 256) as i16));
     if let Some((c, p)) = current_color_row(ui, current_color) {
         act(c, p);
     }

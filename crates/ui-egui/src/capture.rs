@@ -236,7 +236,7 @@ fn active_document(app: &CadApp) -> Option<u64> {
 
 /// The widget egui currently reports as keyboard-focused, if any.
 fn current_focus(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.memory(|memory| memory.focused())
+    ctx.memory(|memory| memory.focused()).filter(|id| *id != crate::framework::drawing_id())
 }
 
 /// Snapshot the active drawing UID, the monotonic document epoch and the focused widget together.

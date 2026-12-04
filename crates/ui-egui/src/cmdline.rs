@@ -67,7 +67,7 @@ pub fn dyn_frame(app: &CadApp) -> Option<crate::dyninput::Frame> {
 /// the command line deaf to typing). While no widget has focus, a pressed Tab becomes a `"\t"`
 /// text event, which keeps its place among the other keystrokes; [`keyboard`] handles it.
 pub fn capture_tab(ctx: &egui::Context, raw: &mut egui::RawInput) {
-    if ctx.egui_wants_keyboard_input() {
+    if crate::framework::widget_has_keyboard(ctx) {
         return;
     }
     raw.events.retain_mut(|e| {
@@ -88,7 +88,9 @@ pub fn capture_tab(ctx: &egui::Context, raw: &mut egui::RawInput) {
 
 /// Tab on the command line: cycle the object snaps under the cursor, type the Dynamic Input
 /// separator (`,` or `<`) after a value, or complete a command name.
-pub(crate) fn tab_has_work(app:&CadApp)->bool { app.session.prompting() || !app.cmd.buffer.is_empty() || dyn_frame(app).is_some() || app.canvas.snap.is_some() }
+pub(crate) fn tab_has_work(app: &CadApp) -> bool {
+    app.session.prompting() || !app.cmd.buffer.is_empty() || dyn_frame(app).is_some() || app.canvas.snap.is_some()
+}
 
 fn tab(app: &mut CadApp) {
     // Grip dimensional input: Tab locks the typed value and moves to the next field.
@@ -108,8 +110,10 @@ fn tab(app: &mut CadApp) {
         // Both values typed: Tab locks the second one as well.
         app.cmd.locked_second = Some(app.cmd.buffer.clone());
     } else {
-        let rows=suggest(app,&app.cmd.buffer);
-        if let Some(s)=rows.get(app.cmd.suggestion_index(&rows).unwrap_or(0)){app.cmd.buffer=s.id.clone();}
+        let rows = suggest(app, &app.cmd.buffer);
+        if let Some(s) = rows.get(app.cmd.suggestion_index(&rows).unwrap_or(0)) {
+            app.cmd.buffer = s.id.clone();
+        }
     }
 }
 

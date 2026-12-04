@@ -8,10 +8,10 @@
 //! runtime with [`host_canvas`], which keeps Enter, the arrows, the edit chords and the clipboard events in egui's
 //! input for the command line and CADCraft's shortcuts while nothing has the focus.
 
+use dock_keymap as craft_keymap;
 use dock_theme as craft_theme;
 use dock_ui as craft_ui;
 use dock_window as craft_window;
-use dock_keymap as craft_keymap;
 use std::sync::{Arc, OnceLock};
 
 use craft_host::target::ShellInfo;
@@ -191,7 +191,6 @@ impl CadApp {
     pub fn close_path(&mut self, ctx: &egui::Context) {
         embed::logic(ctx, || if self.request_quit() { CloseDecision::Hold } else { CloseDecision::Close });
     }
-
 }
 
 /// The drawing's widget, the window's document canvas.
