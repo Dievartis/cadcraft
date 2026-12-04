@@ -104,6 +104,8 @@ fn same_content(a: &ListKey, b: &ListKey) -> bool {
 
 #[derive(Default)]
 pub struct CanvasState {
+    pub(crate) shown: Option<u64>,
+    wants_focus: bool,
     pub list: Option<DisplayList>,
     /// AREA's fixed selected-edge validation, reused across cursor movements.
     area_preview_cache: AreaPreviewCache,
@@ -412,6 +414,36 @@ fn handle_button_navigation(app: &mut CadApp, nav: &Navigation<'_>, inside: bool
     }
     if p.dbl_middle && inside {
         let _ = app.session.zoom_extents();
+    }
+}
+
+fn focus_on_press(resp: &egui::Response) {
+    if resp.is_pointer_button_down_on() && resp.ctx.input(|i| i.pointer.any_pressed()) {
+        resp.request_focus();
+    }
+}
+
+/// A drawing that opens or becomes active asks for the keyboard focus, because typing goes to its command line. So does
+/// the drawing while nothing is focused and its command line has work for Tab. It waits for a modal dialog, menu or
+/// popup to close, and leaves the focus with a text field and with a widget of another window. Called after [`show`], so
+/// a key that opened the drawing is not read again by the command line.
+pub(crate) fn focus_opened(app: &mut CadApp, ctx: &egui::Context) {
+    let doc = app.session.docs.get(app.session.active).map(|doc| doc.uid);
+    if app.canvas.shown != doc {
+        app.canvas.shown = doc;
+        app.canvas.wants_focus = true;
+    }
+    let focused = ctx.memory(|memory| memory.focused());
+    // Escape in a palette's field leaves the focus nowhere.
+    let tab_work = focused.is_none() && crate::cmdline::tab_has_work(app);
+    if !(app.canvas.wants_focus || tab_work) || crate::framework::overlay_open(app, ctx) {
+        return;
+    }
+    app.canvas.wants_focus = false;
+    let drawing = crate::framework::drawing_id();
+    let layer = |id| ctx.read_response(id).map(|widget| widget.layer_id);
+    if !ctx.text_edit_focused() && focused.is_none_or(|id| layer(id) == layer(drawing)) {
+        ctx.memory_mut(|memory| memory.request_focus(drawing));
     }
 }
 
@@ -856,7 +888,7 @@ fn update_hover(app: &mut CadApp, ui: &egui::Ui, inside: bool, hover_pos: Option
         app.canvas.hover_at = None;
     }
     // The open selection cycling list highlights the object of the row under the pointer.
-    if app.canvas.cycle.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if app.canvas.cycle.is_some() && crate::framework::escape_pressed(ui.ctx()) {
         app.canvas.cycle = None;
     }
     if let Some(c) = &app.canvas.cycle {
@@ -1012,7 +1044,8 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     // draws the others.
     let tiles = tile_rects(app, full);
     let rect = tiles.iter().find(|(_, tile)| tile.active).map_or(full, |(r, _)| *r);
-    let resp = ui.interact(full, ui.scope_id().with("canvas"), Sense::click_and_drag());
+    let resp = ui.interact(full, crate::framework::drawing_id(), Sense::click_and_drag());
+    focus_on_press(&resp);
     let painter = ui.painter_at(rect);
     app.canvas.rect = Some(rect);
     app.session.viewport_px = (f64::from(rect.width()).max(1.0), f64::from(rect.height()).max(1.0));

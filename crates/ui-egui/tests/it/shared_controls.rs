@@ -41,6 +41,7 @@ fn pointer(pos: egui::Pos2, pressed: bool) -> Event {
 #[test]
 fn drafting_button_preserves_multicolor_selection_and_accessibility() {
     let ctx = egui::Context::default();
+    cadcraft_ui_egui::framework::install_headless(&ctx);
     ctx.enable_accesskit();
     let mut state = ButtonState { selected: true, ..Default::default() };
     button_frame(&ctx, &mut state, vec![]);
@@ -63,6 +64,7 @@ fn drafting_button_preserves_multicolor_selection_and_accessibility() {
 fn drafting_button_keyboard_disabled_state_and_click_cancellation() {
     for key_code in [Key::Enter, Key::Space] {
         let ctx = egui::Context::default();
+        cadcraft_ui_egui::framework::install_headless(&ctx);
         ctx.enable_accesskit();
         let mut state = ButtonState::default();
         button_frame(&ctx, &mut state, vec![]);
@@ -91,7 +93,7 @@ fn drafting_button_keyboard_disabled_state_and_click_cancellation() {
 
 #[test]
 fn drafting_palette_pointer_and_keyboard_start_the_same_commands() {
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(cadcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut CadApp| {
             app.logic(&ui.ctx().clone());
             app.ui(ui);
@@ -118,13 +120,19 @@ fn drafting_palette_pointer_and_keyboard_start_the_same_commands() {
 fn right_palettes_collapse_arrow_hides_menu() {
     // Install the production font chain before the first pass; the fixture draws the palette
     // directly and would otherwise fall back to egui's fonts instead of the app's chain.
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(|ctx| theme::install_fonts(ctx, "en")).build_ui_state(
-        |ui, app: &mut CadApp| {
-            app.logic(&ui.ctx().clone());
-            cadcraft_ui_egui::palettes::right_palettes(app, ui);
-        },
-        app(),
-    );
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(|ctx| {
+            cadcraft_ui_egui::framework::install_headless(ctx);
+            theme::install_fonts(ctx, "en");
+        })
+        .build_ui_state(
+            |ui, app: &mut CadApp| {
+                app.logic(&ui.ctx().clone());
+                cadcraft_ui_egui::palettes::right_palettes(app, ui);
+            },
+            app(),
+        );
     h.run_steps(5);
     assert!(h.state().ui.show_palettes);
 
@@ -136,7 +144,7 @@ fn right_palettes_collapse_arrow_hides_menu() {
 
 #[test]
 fn toolsets_collapse_arrow_hides_menu() {
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(|ctx| theme::install_fonts(ctx, "en")).with_size(vec2(1600.0, 1000.0)).build_ui_state(
         |ui, app: &mut CadApp| {
             app.logic(&ui.ctx().clone());
             cadcraft_ui_egui::palettes::toolsets(app, ui);
@@ -157,36 +165,46 @@ fn shared_controls_visuals() {
     let Some(directory) = std::env::var_os("CRAFT_UI_SUITE_SHOTS").map(std::path::PathBuf::from) else { return };
     std::fs::create_dir_all(&directory).unwrap();
     for scale in [1.0, 2.0] {
-        let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_pixels_per_point(scale).wgpu().build_ui_state(
-            |ui, app: &mut CadApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app(),
-        );
+        let mut h = Harness::builder()
+            .with_context_setup(cadcraft_ui_egui::framework::install_headless)
+            .with_size(vec2(1600.0, 1000.0))
+            .with_pixels_per_point(scale)
+            .wgpu()
+            .build_ui_state(
+                |ui, app: &mut CadApp| {
+                    app.logic(&ui.ctx().clone());
+                    app.ui(ui);
+                },
+                app(),
+            );
         for (name, size) in [("normal", vec2(1600.0, 1000.0)), ("narrow", vec2(900.0, 600.0))] {
             h.set_size(size);
             h.run_steps(6);
             h.render().unwrap().save(directory.join(format!("cadcraft-{name}-dark-{scale}x.png"))).unwrap();
         }
-        let mut controls = Harness::builder().with_size(vec2(340.0, 150.0)).with_pixels_per_point(scale).wgpu().build_ui_state(
-            |ui, rects: &mut Vec<egui::Rect>| {
-                theme::apply(ui.ctx(), egui::Theme::Dark, false);
-                rects.clear();
-                for enabled in [true, false] {
-                    ui.add_enabled_ui(enabled, |ui| {
-                        ui.horizontal(|ui| {
-                            for selected in [false, true] {
-                                for icon in [icons::Icon::Line, icons::Icon::Circle, icons::Icon::Move] {
-                                    rects.push(icons::button(ui, icon, 40.0, "Drafting control", selected).rect);
+        let mut controls = Harness::builder()
+            .with_context_setup(cadcraft_ui_egui::framework::install_headless)
+            .with_size(vec2(340.0, 150.0))
+            .with_pixels_per_point(scale)
+            .wgpu()
+            .build_ui_state(
+                |ui, rects: &mut Vec<egui::Rect>| {
+                    theme::apply(ui.ctx(), egui::Theme::Dark, false);
+                    rects.clear();
+                    for enabled in [true, false] {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                for selected in [false, true] {
+                                    for icon in [icons::Icon::Line, icons::Icon::Circle, icons::Icon::Move] {
+                                        rects.push(icons::button(ui, icon, 40.0, "Drafting control", selected).rect);
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
-                }
-            },
-            Vec::new(),
-        );
+                    }
+                },
+                Vec::new(),
+            );
         controls.run_steps(4);
         controls.render().unwrap().save(directory.join(format!("cadcraft-controls-dark-{scale}x.png"))).unwrap();
         for (name, index, pressed) in [("hover", 0, false), ("selected-hover", 3, false), ("disabled-hover", 6, false), ("pressed", 0, true)] {

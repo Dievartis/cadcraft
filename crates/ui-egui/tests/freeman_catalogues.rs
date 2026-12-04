@@ -49,7 +49,7 @@ fn blocks_palette_offers_catalogue_sources_and_starts_parametric_placement() {
     app.ui.start_tab = false;
     app.ui.in_window_menu = false;
     let shot = std::env::var_os("CADCRAFT_CATALOGUE_SHOT");
-    let builder = Harness::builder().with_size(egui::vec2(1500.0, 1000.0));
+    let builder = Harness::builder().with_context_setup(cadcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1500.0, 1000.0));
     let builder = if shot.is_some() { builder.wgpu() } else { builder };
     let mut h = builder.build_ui_state(
         |ui, app: &mut CadApp| {
@@ -161,7 +161,7 @@ fn optional_architecture_has_wall_and_opening_editors_and_a_style_dialog() {
     let wall = Handle::parse_hex(wall["handle"].as_str().unwrap()).unwrap();
     let door = app.run("openingadd", json!({"wall":wall.hex(),"distance":1200,"type":"door"})).unwrap();
     let door = Handle::parse_hex(door["handle"].as_str().unwrap()).unwrap();
-    let builder = Harness::builder().with_size(egui::vec2(1500.0, 1000.0));
+    let builder = Harness::builder().with_context_setup(cadcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1500.0, 1000.0));
     let shot = std::env::var_os("CADCRAFT_ARCHITECTURE_SHOT");
     let builder = if shot.is_some() { builder.wgpu() } else { builder };
     let mut h = builder.build_ui_state(

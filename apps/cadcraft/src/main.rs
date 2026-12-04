@@ -189,7 +189,6 @@ impl eframe::App for App {
         follow_desktop(raw, self.desktop_theme.current());
         self.cad.raw_input_hook(ctx, raw);
         self.cad.before_input(ctx);
-        cadcraft_ui_egui::cmdline::capture_tab(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         cadcraft_ui_egui::framework::before_ui(ui.ctx(), frame);

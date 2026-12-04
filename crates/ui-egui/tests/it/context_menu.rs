@@ -198,6 +198,7 @@ fn painted(app: &mut CadApp, ctx: &egui::Context, events: Vec<egui::Event>, modi
 fn shift_right_click_opens_the_snap_menu() {
     let mut app = CadApp::new(Session::new(), Services::default());
     let ctx = egui::Context::default();
+    cadcraft_ui_egui::framework::install_headless(&ctx);
     app.logic(&ctx);
     painted(&mut app, &ctx, Vec::new(), egui::Modifiers::NONE);
     app.cmdline("LINE 0,0");
@@ -221,6 +222,7 @@ fn shift_right_click_opens_the_snap_menu() {
 fn quick_right_click_cancels_a_palette_placement_only() {
     let mut app = CadApp::new(Session::new(), Services::default());
     let ctx = egui::Context::default();
+    cadcraft_ui_egui::framework::install_headless(&ctx);
     app.logic(&ctx);
     painted(&mut app, &ctx, Vec::new(), egui::Modifiers::NONE);
     app.session.execute("line", &json!({ "points": [[0, 0], [4, 0]] })).unwrap();

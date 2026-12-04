@@ -21,8 +21,9 @@ fn harness() -> Harness<'static, CadApp> {
     .unwrap();
     session.open_drawing(d, "Colours", None);
     let mut app = CadApp::new(session, Services::default());
-    app.ui.dialog = Some("stylesmanager".into());
+    app.cmdline("PLOTTERMANAGER");
     let mut h = Harness::builder()
+        .with_context_setup(cadcraft_ui_egui::framework::install_headless)
         .with_size(vec2(1400.0, 900.0))
         // The table's colour and lineweight controls are label-less by design; this test only
         // needs the row labels and the checkbox.

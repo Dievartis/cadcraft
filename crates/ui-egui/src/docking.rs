@@ -760,6 +760,7 @@ impl DockPanels<Panel> for Panels<'_> {
         crate::framework::host_canvas(ui.ctx(), crate::cmdline::tab_has_work(self.app));
         ui.painter().rect_filled(rect, 0.0, crate::theme::Tokens::get().canvas);
         crate::canvas::show(self.app, ui);
+        crate::canvas::focus_opened(self.app, ui.ctx());
 
         crate::framework::host_canvas(ui.ctx(), crate::cmdline::tab_has_work(self.app));
         Some(rect.height())

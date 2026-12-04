@@ -156,6 +156,7 @@ fn hostile_saved_profiles_are_ignored() {
 fn model_background_reaches_the_drawing_area_tokens() {
     let mut a = app();
     let ctx = egui::Context::default();
+    cadcraft_ui_egui::framework::install_headless(&ctx);
     let frame = |a: &mut CadApp| {
         let mut out = ctx.run_ui(Default::default(), |ui| a.ui(ui));
         out.textures_delta.clear();
@@ -179,6 +180,7 @@ fn model_background_reaches_the_drawing_area_tokens() {
 fn every_tab_renders() {
     let mut a = app();
     let ctx = egui::Context::default();
+    cadcraft_ui_egui::framework::install_headless(&ctx);
     for (tab, label) in [
         ("display", "Crosshair size"),
         ("files", "Save new drawings as"),
@@ -221,6 +223,7 @@ fn selection_highlight_settings_set_save_and_show_in_the_selection_tab() {
 
     // The Selection tab is laid out as AutoCAD's.
     let ctx = egui::Context::default();
+    cadcraft_ui_egui::framework::install_headless(&ctx);
     a.cmdline("options");
     a.ui.dialog = Some("options:selection".into());
     let text = render(&mut a, &ctx);

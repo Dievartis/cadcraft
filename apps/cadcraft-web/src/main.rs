@@ -60,7 +60,6 @@ mod web {
             self.0.touch_hook(ctx, raw);
             self.0.raw_input_hook(ctx, raw);
             self.0.before_input(ctx);
-            cadcraft_ui_egui::cmdline::capture_tab(ctx, raw);
         }
         /// Preferences and validated panel placement survive reloads; egui memory is not kept.
         fn save(&mut self, storage: &mut dyn eframe::Storage) {
