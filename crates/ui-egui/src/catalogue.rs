@@ -90,7 +90,9 @@ pub(crate) fn panel(app: &mut CadApp, ui: &mut egui::Ui) {
             ui.horizontal_wrapped(|ui| {
                 for (equipment, label) in [(false, "Furniture"), (true, "Equipment")] {
                     if app.ui.catalogue_tools
-                        && ui.selectable_label(!st.architecture && st.network_tab.is_none() && st.equipment == equipment, crate::i18n::t(label)).clicked()
+                        && ui
+                            .selectable_label(!st.architecture && st.network_tab.is_none() && st.equipment == equipment, crate::i18n::t(label))
+                            .clicked()
                     {
                         st.architecture = false;
                         st.network_tab = None;
@@ -103,9 +105,7 @@ pub(crate) fn panel(app: &mut CadApp, ui: &mut egui::Ui) {
                     st.network_tab = None;
                 }
                 for (index, tab) in crate::palettes::NETWORK_TABS.into_iter().enumerate() {
-                    if app.ui.network_libraries[index]
-                        && ui.selectable_label(st.network_tab == Some(index), crate::i18n::t(tab)).clicked()
-                    {
+                    if app.ui.network_libraries[index] && ui.selectable_label(st.network_tab == Some(index), crate::i18n::t(tab)).clicked() {
                         if st.network_tab != Some(index) {
                             st.network_sections.set_mode(crate::sections::SectionsMode::Closed);
                         }

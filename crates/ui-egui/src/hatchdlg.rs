@@ -406,7 +406,14 @@ pub fn start_pick(app: &mut CadApp, mode: PickMode) {
 
 /// A PAT family repeats along an integer combination of the two tile edges.
 /// The perpendicular neighbour is a second combination with determinant one.
-fn captured_family(start: cadcraft_geom::Vec2, end: cadcraft_geom::Vec2, u: cadcraft_geom::Vec2, v: cadcraft_geom::Vec2, m: i32, n: i32) -> PatternFamily {
+fn captured_family(
+    start: cadcraft_geom::Vec2,
+    end: cadcraft_geom::Vec2,
+    u: cadcraft_geom::Vec2,
+    v: cadcraft_geom::Vec2,
+    m: i32,
+    n: i32,
+) -> PatternFamily {
     let along = u * f64::from(m) + v * f64::from(n);
     let period = along.len();
     let dir = along / period;
@@ -443,7 +450,9 @@ fn capture_lines(d: &Drawing, space: &Space, a: cadcraft_geom::Vec2, b: cadcraft
     let mut guides = Vec::new();
     for entity in entities() {
         let EntityKind::LwPolyline(p) = &entity.kind else { continue };
-        if !p.closed || p.vertices.len() != 4 || p.vertices.iter().any(|q| q.bulge != 0.) { continue; }
+        if !p.closed || p.vertices.len() != 4 || p.vertices.iter().any(|q| q.bulge != 0.) {
+            continue;
+        }
         let mut corners = [None; 4];
         for vertex in &p.vertices {
             let q = vertex.p;
@@ -469,7 +478,9 @@ fn capture_lines(d: &Drawing, space: &Space, a: cadcraft_geom::Vec2, b: cadcraft
         let (mut start, mut end) = (a - origin, b - origin);
         let (s, e) = (coords(start), coords(end));
         let inside = |q: Vec2| (-1e-8..=1.00000001).contains(&q.x) && (-1e-8..=1.00000001).contains(&q.y);
-        if !inside(s) || !inside(e) || start == end { return; }
+        if !inside(s) || !inside(e) || start == end {
+            return;
+        }
         let delta = e - s;
         // Simple LINE geometry retains its original coordinates and short dash period.
         let simple = if delta.x.abs() < 1e-14 {
@@ -487,7 +498,9 @@ fn capture_lines(d: &Drawing, space: &Space, a: cadcraft_geom::Vec2, b: cadcraft
             // Shared vertices round identically, including on neighbouring tiles.
             let snap = |p: Vec2| Vec2::new((p.x * 2048.).round(), (p.y * 2048.).round());
             let (s, e) = (snap(s), snap(e));
-            if s == e { return; }
+            if s == e {
+                return;
+            }
             start = world(s / 2048.);
             end = world(e / 2048.);
             ((e.x - s.x) as i32, (e.y - s.y) as i32)
@@ -497,8 +510,12 @@ fn capture_lines(d: &Drawing, space: &Space, a: cadcraft_geom::Vec2, b: cadcraft
             (m, n) = (-m, -n);
         }
         let (mut gcd, mut k) = (m.abs(), n.abs());
-        while k != 0 { (gcd, k) = (k, gcd % k); }
-        if gcd != 0 { families.push(captured_family(start, end, u, v, m / gcd, n / gcd)); }
+        while k != 0 {
+            (gcd, k) = (k, gcd % k);
+        }
+        if gcd != 0 {
+            families.push(captured_family(start, end, u, v, m / gcd, n / gcd));
+        }
     };
     for entity in entities() {
         match &entity.kind {
@@ -506,7 +523,9 @@ fn capture_lines(d: &Drawing, space: &Space, a: cadcraft_geom::Vec2, b: cadcraft
             EntityKind::LwPolyline(p) if !guides.contains(&entity.handle) => {
                 for (i, vertex) in p.vertices.iter().enumerate() {
                     let next = p.vertices.get(i + 1).or_else(|| if p.closed { p.vertices.first() } else { None });
-                    if let Some(next) = next && vertex.bulge == 0. {
+                    if let Some(next) = next
+                        && vertex.bulge == 0.
+                    {
                         add(vertex.p, next.p, true);
                     }
                 }
