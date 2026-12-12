@@ -64,5 +64,3 @@ mod viewport_double_click_selection;
 mod wall_styles_dialog;
 mod workspace_focus;
 mod zoomed_far_in;
-
-mod measure_dropdown;
