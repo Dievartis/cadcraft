@@ -1,4 +1,4 @@
-[workspace]
+﻿[workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 # A patched copy of a craft-libs crate, built as a dependency only (see [patch] below).
@@ -84,7 +84,7 @@ hayro = { version = "=0.7.1", default-features = false }
 craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "453b0da782ccef39be9a6dac8d27c80b553ef1cc", features = ["serde"] }
 craft-window = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "453b0da782ccef39be9a6dac8d27c80b553ef1cc", features = ["egui"] }
 egui = { version = "0.37", default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"] }
-# Resizable table columns (About ▸ Contributors / Models); no image loaders.
+# Resizable table columns (About â–¸ Contributors / Models); no image loaders.
 egui_extras = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
 eframe = { version = "0.37", default-features = false }
@@ -144,7 +144,7 @@ egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "6d518fc79
 eframe = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
 # storytold/winit a517b38 plus W30 (the launcher's activation token, storytold/winit#14); back to
 # storytold/winit once that merges.
-winit = { git = "https://github.com/bmh129/winit.git", rev = "78df1155809d1def666e0f31bd786f9b14732cf9" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "78df1155809d1def666e0f31bd786f9b14732cf9" }
 
 # craft-libs' craft-dwg leaves wasm32 without a DWG bridge, so the web build could not open or save DWG. The copy in vendor/craft-dwg builds it there
 # too (CADCraft PR #2512). Remove this patch and the copy when craft-libs does the same.
