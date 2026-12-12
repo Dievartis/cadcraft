@@ -194,7 +194,7 @@ fn types_not_available_yet_say_so() {
     let mut s = Session::new();
     boxed(&mut s);
     s.execute("bedit", &json!({ "name": "Box" })).unwrap();
-    for t in ["polar", "xy", "rotation", "flip", "base", "alignment"] {
+    for t in ["polar", "xy", "flip", "base", "alignment"] {
         let e = s.execute("bparameter", &json!({ "type": t, "start": [0, 0], "end": [1, 0] })).unwrap_err().to_string();
         assert!(e.contains("not available yet"), "{t}: {e}");
     }
@@ -202,7 +202,7 @@ fn types_not_available_yet_say_so() {
     let e = s.execute("baction", &json!({ "parameter": 1, "type": "scale", "handles": [] })).unwrap_err().to_string();
     assert!(e.contains("handles"), "{e}");
     let any = s.doc().unwrap().model.iter().next().unwrap().handle.hex();
-    let e = s.execute("baction", &json!({ "parameter": 1, "type": "scale", "handles": [any] })).unwrap_err().to_string();
+    let e = s.execute("baction", &json!({ "parameter": 1, "type": "flip", "handles": [any] })).unwrap_err().to_string();
     assert!(e.contains("not available yet"), "{e}");
 }
 
@@ -434,4 +434,70 @@ fn hostile_visibility_params_never_panic() {
     s.script("-BVSTATE\nD\n,,,\n").unwrap();
     s.input(Input::Cancel).unwrap();
     assert!(s.running.is_none());
+}
+
+#[test]
+fn dynamic_actions_survive_library_and_clipboard_transfers() {
+    use cadcraft_engine::cmd::{
+        clipboard,
+        file::{IoHooks, set_io},
+    };
+    use cadcraft_engine::doc::Drawing;
+    set_io(IoHooks {
+        read: |bytes, _| cadcraft_io::read_dxf(bytes).map_err(|e| e.to_string()),
+        write: |d, _| Ok(cadcraft_io::write_dxf(d).into_bytes()),
+        plot: None,
+    });
+    let mut s = Session::new();
+    let (r, c, i) = boxed(&mut s);
+    s.execute("bedit", &json!({"name":"Box"})).unwrap();
+    s.script("BPARAMETER L 0,0 10,0 5,-2\n\n").unwrap();
+    let arc = s.execute("arc", &json!({"center":[0,0],"radius":5,"start":0,"end":30})).unwrap()["handle"].clone();
+    s.script("BACTION 5,0\nScale\n0,0\n").unwrap();
+    s.input(Input::Pick(vec![h(&r), h(&arc)])).unwrap();
+    s.script("\n0,-2\n").unwrap();
+    s.script("BACTION 5,0\nArray\n4\n").unwrap();
+    s.input(Input::Pick(vec![h(&c)])).unwrap();
+    s.script("\n0,-3\n").unwrap();
+    s.script("BPARAMETER R 0,3 10,3\n\n").unwrap();
+    s.script("BACTION 0,3\n").unwrap();
+    s.input(Input::Pick(vec![h(&r)])).unwrap();
+    s.script("\n0,-4\nBCLOSE\n\n").unwrap();
+    let set = |s: &mut Session, i: &Value, name: &str, v: &str| {
+        s.execute("blocks.reference.set", &json!({"handle":i,"name":name,"value":v})).unwrap();
+    };
+    let path = std::env::temp_dir().join(format!("cadcraft-dynamic-transfer-{}.dxf", std::process::id()));
+    std::fs::write(&path, cadcraft_io::write_dxf(s.doc().unwrap())).unwrap();
+    set(&mut s, &i, "Distance1", "20");
+    assert_eq!(corners(&s, &i)[2], (25., 15.));
+    s.execute("copyclip", &json!({"handles":[i]})).unwrap();
+    let text = clipboard::system_text(&s).unwrap();
+    for mode in ["clipboard", "system", "library"] {
+        s.open_drawing(Drawing::new_metric(), mode, None);
+        let dest = if mode == "library" {
+            s.execute("blocklibimport", &json!({"path":path,"block":"Box","name":"Window"})).unwrap();
+            s.execute("insert", &json!({"name":"Window","at":[20,5]})).unwrap()["handle"].clone()
+        } else {
+            if mode == "system" {
+                assert!(clipboard::load_system_text(&mut s, &text));
+            }
+            s.execute("pasteclip", &json!({"at":[20,5]})).unwrap()["handles"][0].clone()
+        };
+        if mode != "library" {
+            assert_eq!(corners(&s, &dest)[2], (25., 15.), "{mode}");
+        }
+        let reopened = cadcraft_io::read_dxf(cadcraft_io::write_dxf(s.doc().unwrap()).as_bytes()).unwrap();
+        s.open_drawing(reopened, "reopened", None);
+        set(&mut s, &dest, "Distance1", "12");
+        assert_eq!(corners(&s, &dest)[2], (17., 11.), "{mode}");
+        let d = s.doc().unwrap();
+        let EntityKind::Insert(ins) = &d.entity(h(&dest)).unwrap().kind else { panic!() };
+        assert_eq!(d.block(&ins.block).unwrap().entities.iter().filter(|e| matches!(e.kind, EntityKind::Circle(_))).count(), 3, "{mode}");
+        let swing = d.block(&ins.block).unwrap().entities.iter().find_map(|e| if let EntityKind::Arc(a) = &e.kind { Some(a) } else { None }).unwrap();
+        assert!((swing.radius - 6.).abs() < 1e-8 && (swing.end - swing.start - 30_f64.to_radians()).abs() < 1e-8, "{mode}");
+        set(&mut s, &dest, "Angle1", "90");
+        let rotated = corners(&s, &dest);
+        assert!((rotated[1].0 - rotated[0].0).abs() < 1e-8 && rotated[1].1 > rotated[0].1, "{mode}: {rotated:?}");
+    }
+    std::fs::remove_file(path).unwrap();
 }

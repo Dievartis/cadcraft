@@ -24,14 +24,14 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("bparameter", "Parameter", run_bparameter)
             .alias(&["-bparameter"])
             .params(
-                "{type: \"linear\"|\"point\"|\"visibility\"|\"lookup\", repeat: angle (degrees), spacing, count (including source), handles?; linear: start: [x,y], end: [x,y], labelAt?: [x,y] (where the label goes; default on the line); point: at: [x,y], labelAt?: [x,y]; visibility: at: [x,y] (one state, VisibilityState0, showing every object; one per block); lookup: at: [x,y], name?: its name in the editor (default Lookup), description?: text, palette?: bool (shown in Properties; default true); label?: property name (default Distance1/Position1/Visibility1/Lookup1…), grips?: 0|1|2 (linear, default 2) or 0|1 (point, visibility, lookup, default 1)} → {node, element, label} (editor coordinates)",
+                "{type: \"linear\"|\"rotation\"|\"point\"|\"visibility\"|\"lookup\", repeat: angle (degrees), spacing, count (including source), handles?; linear: start: [x,y], end: [x,y], labelAt?: [x,y] (where the label goes; default on the line); point: at: [x,y], labelAt?: [x,y]; visibility: at: [x,y] (one state, VisibilityState0, showing every object; one per block); lookup: at: [x,y], name?: its name in the editor (default Lookup), description?: text, palette?: bool (shown in Properties; default true); label?: property name (default Distance1/Position1/Visibility1/Lookup1…), grips?: 0|1|2 (linear, default 2) or 0|1 (point, visibility, lookup, default 1)} → {node, element, label} (editor coordinates)",
             )
             .enabled(authoring)
             .interactive(|_| Ok(Box::new(BparameterM::default()))),
         CommandSpec::new("baction", "Action", run_baction)
             .alias(&["-baction"])
             .params(
-                "{parameter: graph id or property name (\"Distance1\"), type: \"stretch\"|\"move\"|\"lookup\" (a lookup parameter's, and the default for one: its empty lookup table, one per parameter; fill it with BLOOKUPTABLE), point?: \"start\"|\"second\" (which end of a linear parameter it follows, default second), handles: [objects], frame?: [[x,y],[x,y]] (stretch: corners) | polygon?: [[x,y]…] (stretch: a crossing polygon), at?: [x,y] (where the action shows; default the parameter's point)} → {node, name} (editor coordinates)",
+                "{parameter: graph id or property name (\"Distance1\"), type: \"scale\" (pivot?: [x,y]) | \"array\" (spacing: positive distance) | \"rotate\" | \"stretch\"|\"move\"|\"lookup\" (a lookup parameter's, and the default for one: its empty lookup table, one per parameter; fill it with BLOOKUPTABLE), point?: \"start\"|\"second\" (which end of a linear parameter it follows, default second), handles: [objects], frame?: [[x,y],[x,y]] (stretch: corners) | polygon?: [[x,y]…] (stretch: a crossing polygon), at?: [x,y] (where the action shows; default the parameter's point)} → {node, name} (editor coordinates)",
             )
             .enabled(authoring)
             .interactive(|_| Ok(Box::new(BactionM::default()))),
@@ -95,16 +95,20 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let label = str_param(p, "label").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let spec = match str_param(p, "type").map(str::to_ascii_lowercase).as_deref() {
-        Some("linear") => {
+        Some(kind @ ("linear" | "rotation")) => {
             let start = point_param(p, "start").ok_or_else(|| bad("bparameter", "`start` ([x, y]) is required"))?;
             let end = point_param(p, "end").ok_or_else(|| bad("bparameter", "`end` ([x, y]) is required"))?;
             let label_offset = point_param(p, "labelAt").map_or(0.0, |at| offset_of(start, end, at));
-            ParameterSpec::Linear {
-                base: to_block(start, base),
-                end: to_block(end, base),
-                label,
-                label_offset,
-                grips: grips_param("bparameter", p, 2, 2)?,
+            if kind == "rotation" {
+                ParameterSpec::Rotation { base: to_block(start, base), end: to_block(end, base), label, grips: grips_param("bparameter", p, 1, 1)? }
+            } else {
+                ParameterSpec::Linear {
+                    base: to_block(start, base),
+                    end: to_block(end, base),
+                    label,
+                    label_offset,
+                    grips: grips_param("bparameter", p, 2, 2)?,
+                }
             }
         }
         Some("point") => {
@@ -132,7 +136,7 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
                 grips: grips_param("bparameter", p, 1, 1)?,
             }
         }
-        Some(other) if ["alignment", "base", "polar", "xy", "rotation", "flip"].contains(&other) => {
+        Some(other) if ["alignment", "base", "polar", "xy", "flip"].contains(&other) => {
             return Err(bad("bparameter", format!("{other} parameters are not available yet")));
         }
         _ => return Err(bad("bparameter", "`type` is \"linear\", \"point\", \"visibility\" or \"lookup\"")),
@@ -151,6 +155,10 @@ fn run_bparameter(s: &mut Session, p: &Value) -> Result<Value> {
 /// A parameter of the edited block as BACTION follows it, in editor coordinates.
 #[derive(Clone, Debug, PartialEq)]
 enum Followed {
+    Rotation {
+        node: i32,
+        at: Vec2,
+    },
     Linear {
         node: i32,
         base: Vec2,
@@ -170,20 +178,29 @@ enum Followed {
 impl Followed {
     fn node(&self) -> i32 {
         match self {
-            Followed::Linear { node, .. } | Followed::Point { node, .. } | Followed::Lookup { node, .. } => *node,
+            Followed::Rotation { node, .. } | Followed::Linear { node, .. } | Followed::Point { node, .. } | Followed::Lookup { node, .. } => *node,
         }
     }
 }
 
 /// The parameters of `block` an action can follow, in editor coordinates.
 fn followable(d: &Drawing, block: &str, base: Vec2) -> Vec<Followed> {
-    let lookups: Vec<i32> = dynamic_block(d, block)
+    let model = dynamic_block(d, block);
+    let lookups: Vec<i32> = model
+        .as_ref()
         .map(|m| m.parameters.iter().filter(|p| matches!(p.kind, ParameterKind::Lookup { .. })).map(|p| p.node).collect())
         .unwrap_or_default();
     marks(d, block)
         .into_iter()
         .filter_map(|m| match m {
             Mark::Linear { node, base: b, end, .. } => Some(Followed::Linear { node, base: b.xy() - base, end: end.xy() - base }),
+            Mark::Parameter { node, at, .. }
+                if model
+                    .as_ref()
+                    .is_some_and(|m| m.parameters.iter().any(|p| p.node == node && matches!(p.kind, ParameterKind::Rotation { .. }))) =>
+            {
+                Some(Followed::Rotation { node, at: at.xy() - base })
+            }
             Mark::Point { node, at, .. } => Some(Followed::Point { node, at: at.xy() - base }),
             Mark::List { node, at, .. } if lookups.contains(&node) => Some(Followed::Lookup { node, at: at.xy() - base }),
             _ => None,
@@ -270,6 +287,13 @@ fn stretch_lists(d: &Drawing, handles: &[Handle], frame: &[Vec2]) -> (Vec<Handle
     (selection, vertices)
 }
 
+#[derive(Default)]
+struct ActionOptions {
+    at: Option<Vec2>,
+    pivot: Option<Vec2>,
+    spacing: Option<f64>,
+}
+
 /// Add the action: `kind` "stretch" or "move" following `param` (at its `point`), on `handles`.
 fn add(
     s: &mut Session,
@@ -278,7 +302,7 @@ fn add(
     point: ParamPoint,
     handles: &[Handle],
     frame: Option<Vec<Vec2>>,
-    at: Option<Vec2>,
+    options: ActionOptions,
 ) -> Result<Value> {
     let (block, base) = editing(s)?;
     if handles.len() > cadcraft_doc::dynblock::MAX_ACTION_ITEMS {
@@ -296,9 +320,9 @@ fn add(
                 *end
             }
         }
-        Followed::Point { at, .. } | Followed::Lookup { at, .. } => *at,
+        Followed::Rotation { at, .. } | Followed::Point { at, .. } | Followed::Lookup { at, .. } => *at,
     };
-    let at = to_block(at.unwrap_or(shown), base);
+    let at = to_block(options.at.unwrap_or(shown), base);
     match (param, kind) {
         (Followed::Lookup { .. }, "lookup") => {}
         (Followed::Lookup { .. }, _) => return Err(bad("baction", "a lookup parameter's action is its lookup table (`type`: \"lookup\")")),
@@ -320,7 +344,20 @@ fn add(
         }
         "move" => ActionSpec::Move { parameter: param.node(), point, selection: handles.to_vec(), at },
         "lookup" => ActionSpec::Lookup { parameter: param.node(), at },
-        "array" | "scale" | "rotate" | "flip" | "polarstretch" => {
+        "scale" => {
+            let Followed::Linear { base: start, .. } = param else {
+                return Err(bad("baction", "Scale needs a linear parameter"));
+            };
+            ActionSpec::Scale { parameter: param.node(), selection: handles.to_vec(), at, pivot: to_block(options.pivot.unwrap_or(*start), base) }
+        }
+        "array" => ActionSpec::Array {
+            parameter: param.node(),
+            selection: handles.to_vec(),
+            at,
+            spacing: options.spacing.ok_or_else(|| bad("baction", "Array needs a positive spacing"))?,
+        },
+        "rotate" => ActionSpec::Rotate { parameter: param.node(), selection: handles.to_vec(), at },
+        "flip" | "polarstretch" => {
             return Err(bad("baction", format!("{kind} actions are not available yet")));
         }
         _ => return Err(bad("baction", "`type` is \"stretch\", \"move\" or \"lookup\"")),
@@ -342,8 +379,9 @@ fn run_baction(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Followed::Lookup { .. }) => "lookup".to_string(),
         (None, _) => return Err(bad("baction", "`type` is required")),
     };
+    let options = ActionOptions { at: point_param(p, "at"), pivot: point_param(p, "pivot"), spacing: p.get("spacing").and_then(Value::as_f64) };
     if kind == "lookup" {
-        return add(s, &param, &kind, ParamPoint::End, &[], None, point_param(p, "at"));
+        return add(s, &param, &kind, ParamPoint::End, &[], None, options);
     }
     let point = match str_param(p, "point").map(str::to_ascii_lowercase).as_deref() {
         None | Some("second") | Some("end") => ParamPoint::End,
@@ -367,7 +405,7 @@ fn run_baction(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(_)) => return Err(bad("baction", "`polygon` needs three or more points")),
         (None, None) => None,
     };
-    add(s, &param, &kind, point, &handles, frame, point_param(p, "at"))
+    add(s, &param, &kind, point, &handles, frame, options)
 }
 
 /// Read keyword input: `text` (any case, an optional leading `_`) against `options`, each
@@ -438,6 +476,7 @@ enum PStage {
 #[derive(Default)]
 struct BparameterM {
     stage: PStage,
+    rotation: bool,
     linear: bool,
     visibility: bool,
     lookup: bool,
@@ -471,6 +510,8 @@ impl BparameterM {
             json!({ "type": "lookup", "at": [self.start.x, self.start.y], "label": label, "name": self.name, "description": self.description, "palette": !self.hidden, "grips": grips })
         } else if self.visibility {
             json!({ "type": "visibility", "at": [self.start.x, self.start.y], "label": label, "grips": grips })
+        } else if self.rotation {
+            json!({"type":"rotation","start":[self.start.x,self.start.y],"end":[self.end.x,self.end.y],"label":label,"grips":grips})
         } else if self.linear {
             json!({ "type": "linear", "start": [self.start.x, self.start.y], "end": [self.end.x, self.end.y], "labelAt": [self.label_at.x, self.label_at.y], "label": label, "grips": grips })
         } else {
@@ -531,6 +572,11 @@ impl Interactive for BparameterM {
             PStage::Type => {
                 let Some(t) = text_of(&i) else { return Ok(Step::Continue) };
                 match keyword(t, TYPES) {
+                    Some("Rotation") => {
+                        self.rotation = true;
+                        self.linear = true;
+                        self.stage = PStage::Start;
+                    }
                     Some("Linear") => (self.linear, self.stage) = (true, PStage::Start),
                     Some("pOint") => (self.linear, self.stage) = (false, PStage::Location),
                     Some("Visibility") => (self.visibility, self.stage) = (true, PStage::Location),
@@ -573,7 +619,7 @@ impl Interactive for BparameterM {
                         s.echo("The endpoint must differ from the start point.");
                     } else {
                         self.end = p;
-                        self.stage = PStage::LinearLabel;
+                        self.stage = if self.rotation { PStage::PointGrips } else { PStage::LinearLabel };
                     }
                 }
             }
@@ -649,6 +695,8 @@ enum AStage {
     Corner,
     Opposite,
     Polygon,
+    Pivot,
+    Spacing,
     Objects,
     Location,
 }
@@ -659,6 +707,7 @@ struct BactionM {
     stage: AStage,
     param: Option<Followed>,
     kind: &'static str,
+    options: ActionOptions,
     point: ParamPoint,
     frame: Vec<Vec2>,
     select: SelectPhase,
@@ -669,6 +718,8 @@ impl BactionM {
     /// After the parameter (and its action type): what the action asks next.
     fn after_type(&mut self) {
         self.stage = match (&self.param, self.kind) {
+            (_, "scale") => AStage::Pivot,
+            (_, "array") => AStage::Spacing,
             (Some(Followed::Linear { .. }), _) => AStage::Point,
             (_, "stretch") => AStage::Corner,
             _ => AStage::Objects,
@@ -703,8 +754,10 @@ impl Interactive for BactionM {
                     .kw(if self.frame.is_empty() { &[] } else { &["Undo"] })
                     .base_opt(self.frame.last().copied())
             }
+            AStage::Pivot => Prompt::new("Specify scale base point", Accept::POINT),
+            AStage::Spacing => Prompt::new("Enter array spacing", Accept::NUMBER),
             AStage::Objects => self.select.prompt(),
-            AStage::Location if self.kind == "lookup" => Prompt::new("Specify action location", Accept::POINT),
+            AStage::Location if matches!(self.kind, "lookup" | "rotate" | "array" | "scale") => Prompt::new("Specify action location", Accept::POINT),
             AStage::Location => Prompt::new("Specify action location", Accept::POINT).kw(&["Multiplier", "Offset"]),
         }
     }
@@ -720,7 +773,7 @@ impl Interactive for BactionM {
                         let reach = (s.pixel_size() * s.settings.pickbox.max(1.0) * 3.0).max(1e-9);
                         let near = |f: &Followed| match f {
                             Followed::Linear { base, end, .. } => segment_distance(*base, *end, *p),
-                            Followed::Point { at, .. } | Followed::Lookup { at, .. } => (*at - *p).len(),
+                            Followed::Rotation { at, .. } | Followed::Point { at, .. } | Followed::Lookup { at, .. } => (*at - *p).len(),
                         };
                         let list = followable(s.doc()?, &block, base);
                         list.into_iter().map(|f| (near(&f), f)).filter(|(d, _)| *d <= reach).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, f)| f)
@@ -739,6 +792,11 @@ impl Interactive for BactionM {
                         self.kind = "lookup";
                         self.stage = AStage::Location;
                     }
+                    Some(f @ Followed::Rotation { .. }) => {
+                        self.param = Some(f);
+                        self.kind = "rotate";
+                        self.stage = AStage::Objects;
+                    }
                     Some(f) => {
                         self.param = Some(f);
                         self.stage = AStage::Type;
@@ -754,6 +812,8 @@ impl Interactive for BactionM {
                     &[("Array", "A"), ("Move", "M"), ("Scale", "S"), ("sTretch", "T")]
                 };
                 match keyword(t, opts) {
+                    Some("Scale") => self.kind = "scale",
+                    Some("Array") => self.kind = "array",
                     Some("Move") => self.kind = "move",
                     Some("sTretch") => self.kind = "stretch",
                     Some(other) => return Err(EngineError::Other(format!("{other} actions are not available yet."))),
@@ -812,6 +872,20 @@ impl Interactive for BactionM {
                     }
                 }
             },
+            AStage::Pivot => {
+                if let Input::Point(p) = i {
+                    self.options.pivot = Some(p);
+                    self.stage = AStage::Objects;
+                }
+            }
+            AStage::Spacing => {
+                if let Some(spacing) = text_of(&i).and_then(|t| t.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.) {
+                    self.options.spacing = Some(spacing);
+                    self.stage = AStage::Objects;
+                } else {
+                    s.echo("Enter a positive spacing.");
+                }
+            }
             AStage::Objects => match self.select.feed(s, &i)? {
                 SelOutcome::More => {}
                 SelOutcome::Empty => return Ok(Step::Done),
@@ -824,7 +898,8 @@ impl Interactive for BactionM {
                 Input::Point(p) => {
                     let Some(param) = self.param.clone() else { return Ok(Step::Done) };
                     let frame = (self.kind == "stretch").then(|| self.frame.clone());
-                    return add(s, &param, self.kind, self.point, &self.picked, frame, Some(*p)).map(|_| Step::Done);
+                    self.options.at = Some(*p);
+                    return add(s, &param, self.kind, self.point, &self.picked, frame, std::mem::take(&mut self.options)).map(|_| Step::Done);
                 }
                 _ => {
                     if let Some(k) = text_of(&i).and_then(|t| keyword(t, &[("Multiplier", "M"), ("Offset", "O")])) {

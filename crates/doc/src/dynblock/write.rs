@@ -35,16 +35,45 @@ const UNSET: f64 = 1.797_693_134_862_314e99;
 pub enum ParameterSpec {
     /// A distance from `base` to `end` (Distance1), its label `label_offset` from the line (to
     /// its left, looking from base to end), with 0, 1 (end) or 2 grips.
-    Linear { base: Vec3, end: Vec3, label: Option<String>, label_offset: f64, grips: u8 },
+    Linear {
+        base: Vec3,
+        end: Vec3,
+        label: Option<String>,
+        label_offset: f64,
+        grips: u8,
+    },
+    Rotation {
+        base: Vec3,
+        end: Vec3,
+        label: Option<String>,
+        grips: u8,
+    },
     /// A position (Position1), its label at `label_at`, with 0 or 1 grip.
-    Point { at: Vec3, label: Option<String>, label_at: Vec3, grips: u8 },
+    Point {
+        at: Vec3,
+        label: Option<String>,
+        label_at: Vec3,
+        grips: u8,
+    },
     /// Named visibility states (Visibility1) of `objects`, at `at`, with 0 or 1 grip: one state,
     /// `VisibilityState0`, showing them all. A block has one at most.
-    Visibility { at: Vec3, label: Option<String>, objects: Vec<Handle>, grips: u8 },
+    Visibility {
+        at: Vec3,
+        label: Option<String>,
+        objects: Vec<Handle>,
+        grips: u8,
+    },
     /// A value picked from a lookup table (Lookup1), at `at`, with 0 or 1 grip. `name` is its name
     /// in the Block Editor (default Lookup), `description` the property's, and `show` whether
     /// references show it in Properties. Its table comes with a lookup action (BACTION).
-    Lookup { at: Vec3, label: Option<String>, name: Option<String>, description: String, show: bool, grips: u8 },
+    Lookup {
+        at: Vec3,
+        label: Option<String>,
+        name: Option<String>,
+        description: String,
+        show: bool,
+        grips: u8,
+    },
 }
 
 /// What a grip is: a linear parameter's (pointing along `Vec3`), a point's, or a visibility or
@@ -52,6 +81,7 @@ pub enum ParameterSpec {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GripKind {
     Linear(Vec3),
+    Rotation,
     Xy,
     Visibility,
     Lookup,
@@ -76,12 +106,44 @@ pub enum ParamPoint {
 pub enum ActionSpec {
     /// Moves the listed vertices of `vertices`' objects (inside `frame`, a rectangle's two corners
     /// or a polygon) and the other selected objects whole.
-    Stretch { parameter: i32, point: ParamPoint, frame: Vec<Vec2>, selection: Vec<Handle>, vertices: Vec<(Handle, Vec<i32>)>, at: Vec3 },
+    Stretch {
+        parameter: i32,
+        point: ParamPoint,
+        frame: Vec<Vec2>,
+        selection: Vec<Handle>,
+        vertices: Vec<(Handle, Vec<i32>)>,
+        at: Vec3,
+    },
+    Scale {
+        parameter: i32,
+        selection: Vec<Handle>,
+        at: Vec3,
+        pivot: Vec3,
+    },
+    Rotate {
+        parameter: i32,
+        selection: Vec<Handle>,
+        at: Vec3,
+    },
+    Array {
+        parameter: i32,
+        selection: Vec<Handle>,
+        at: Vec3,
+        spacing: f64,
+    },
     /// Moves the selected objects.
-    Move { parameter: i32, point: ParamPoint, selection: Vec<Handle>, at: Vec3 },
+    Move {
+        parameter: i32,
+        point: ParamPoint,
+        selection: Vec<Handle>,
+        at: Vec3,
+    },
     /// The lookup table of lookup parameter `parameter`, empty until it is filled
     /// ([`set_lookup_table`](super::set_lookup_table)). A lookup parameter has one at most.
-    Lookup { parameter: i32, at: Vec3 },
+    Lookup {
+        parameter: i32,
+        at: Vec3,
+    },
 }
 
 /// One node of the evaluation graph: its index, flags, graph id, object and the first and last
@@ -399,6 +461,11 @@ impl<'a> Author<'a> {
                 self.class("BLOCKLINEARGRIP", "AcDbBlockLinearGrip");
                 "BLOCKLINEARGRIP"
             }
+            GripKind::Rotation => {
+                tags.push(tag(100, "AcDbBlockRotationGrip"));
+                self.class("BLOCKROTATIONGRIP", "AcDbBlockRotationGrip");
+                "BLOCKROTATIONGRIP"
+            }
             GripKind::Xy => {
                 tags.push(tag(100, "AcDbBlockXYGrip"));
                 self.class("BLOCKXYGRIP", "AcDbBlockXYGrip");
@@ -494,7 +561,12 @@ pub(super) fn finite(p: Vec3) -> bool {
 /// Add parameter `spec` to block `name` (any case); its graph id.
 pub fn add_parameter(d: &mut Drawing, name: &str, spec: &ParameterSpec) -> Result<i32, String> {
     match spec {
-        ParameterSpec::Linear { base, end, label, label_offset, grips } => {
+        ParameterSpec::Linear { base, end, label, grips, .. } | ParameterSpec::Rotation { base, end, label, grips } => {
+            let rotation = matches!(spec, ParameterSpec::Rotation { .. });
+            let label_offset = match spec {
+                ParameterSpec::Linear { label_offset, .. } => *label_offset,
+                _ => 0.,
+            };
             // Two finite points far apart can still be infinitely far from each other, and the
             // direction is written into the grips.
             if !finite(*base) || !finite(*end) || !finite(*end - *base) || !label_offset.is_finite() {
@@ -507,15 +579,25 @@ pub fn add_parameter(d: &mut Drawing, name: &str, spec: &ParameterSpec) -> Resul
                 return Err("A linear parameter has 0, 1 or 2 grips.".into());
             }
             let record = name.trim().to_ascii_uppercase();
-            let label = label.clone().unwrap_or_else(|| free_label(d, &record, "Distance"));
+            let label = label.clone().unwrap_or_else(|| free_label(d, &record, if rotation { "Angle" } else { "Distance" }));
             let mut a = Author::open(d, name)?;
-            let element = a.element_name("Linear");
+            let element = a.element_name(if rotation { "Rotation" } else { "Linear" });
             let (h, id) = (a.d.new_handle(), a.graph.next_id());
             let param = a.graph.add_node(id, h);
             let first_grip = a.new.len();
             let dir = *end - *base;
-            let end_grip =
-                if *grips >= 1 { a.grip(param, *end, "End Grip", ["UpdatedEndX", "UpdatedEndY"], UNSET, GripKind::Linear(dir)) } else { 0 };
+            let end_grip = if *grips >= 1 {
+                a.grip(
+                    param,
+                    *end,
+                    "End Grip",
+                    ["UpdatedEndX", "UpdatedEndY"],
+                    UNSET,
+                    if rotation { GripKind::Rotation } else { GripKind::Linear(dir) },
+                )
+            } else {
+                0
+            };
             let base_grip =
                 if *grips >= 2 { a.grip(param, *base, "Base Grip", ["UpdatedBaseX", "UpdatedBaseY"], 0.0, GripKind::Linear(-dir)) } else { 0 };
             let mut tags = element_head(h, a.graph.handle, id, &element, if *grips == 2 { 32 } else { 1 });
@@ -537,11 +619,20 @@ pub fn add_parameter(d: &mut Drawing, name: &str, spec: &ParameterSpec) -> Resul
                     tags.extend([tag(count, 1), tag(id_code, grip), tag(name_code, value)]);
                 }
             }
-            tags.extend([tag(177, 0), tag(100, "AcDbBlockLinearParameter"), tag(305, &label), tag(306, ""), real(140, *label_offset), tag(307, "")]);
+            let (kind, cpp) = if rotation {
+                ("BLOCKROTATIONPARAMETER", "AcDbBlockRotationParameter")
+            } else {
+                ("BLOCKLINEARPARAMETER", "AcDbBlockLinearParameter")
+            };
+            tags.extend([tag(177, 0), tag(100, cpp), tag(305, &label), tag(306, "")]);
+            if rotation {
+                point(&mut tags, 1011, *end);
+            }
+            tags.extend([real(140, if rotation { dir.xy().angle() } else { label_offset }), tag(307, "")]);
             tags.extend([tag(96, 1), real(141, 0.0), real(142, 0.0), real(143, 0.0), tag(175, 0)]);
             // The parameter's object goes before its grips, as AutoCAD lists them.
-            a.new.insert(first_grip, ForeignObject { handle: h, kind: "BLOCKLINEARPARAMETER".into(), tags });
-            a.class("BLOCKLINEARPARAMETER", "AcDbBlockLinearParameter");
+            a.new.insert(first_grip, ForeignObject { handle: h, kind: kind.into(), tags });
+            a.class(kind, cpp);
             a.finish();
             Ok(id)
         }
@@ -760,6 +851,9 @@ pub fn add_action(d: &mut Drawing, name: &str, spec: &ActionSpec) -> Result<i32,
         ActionSpec::Stretch { parameter, point, selection, at, .. } | ActionSpec::Move { parameter, point, selection, at } => {
             (*parameter, *point, selection, *at)
         }
+        ActionSpec::Scale { parameter, selection, at, .. }
+        | ActionSpec::Rotate { parameter, selection, at }
+        | ActionSpec::Array { parameter, selection, at, .. } => (*parameter, ParamPoint::End, selection, *at),
         ActionSpec::Lookup { parameter, at } => return add_lookup_action(d, name, *parameter, *at),
     };
     if !finite(at) {
@@ -773,9 +867,20 @@ pub fn add_action(d: &mut Drawing, name: &str, spec: &ActionSpec) -> Result<i32,
     }
     let m = dynamic_block(d, name).ok_or("The block has no parameters; add one first (BPARAMETER).")?;
     let p = m.parameters.iter().find(|p| p.node == parameter).ok_or_else(|| format!("No parameter {parameter} in the block."))?;
+    match spec {
+        ActionSpec::Scale { pivot, .. } if !finite(*pivot) || !matches!(p.kind, ParameterKind::Linear { .. }) => {
+            return Err("Scale needs a linear parameter and a finite base point.".into());
+        }
+        ActionSpec::Array { spacing, .. } if !spacing.is_finite() || *spacing <= 0. || !matches!(p.kind, ParameterKind::Linear { .. }) => {
+            return Err("Array needs a linear parameter and positive spacing.".into());
+        }
+        ActionSpec::Rotate { .. } if !matches!(p.kind, ParameterKind::Rotation { .. }) => return Err("Rotate needs a rotation parameter.".into()),
+        _ => {}
+    }
     let connections = match (&p.kind, point_of) {
         (ParameterKind::Linear { .. }, ParamPoint::End) => ["EndXDelta", "EndYDelta"],
         (ParameterKind::Linear { .. }, ParamPoint::Base) => ["BaseXDelta", "BaseYDelta"],
+        (ParameterKind::Rotation { .. }, _) if matches!(spec, ActionSpec::Rotate { .. }) => ["UpdatedBaseX", "UpdatedBaseY"],
         (ParameterKind::Point { .. }, _) => ["XDelta", "YDelta"],
         _ => return Err(format!("A {} can't be followed by this action yet.", p.element)),
     };
@@ -784,6 +889,9 @@ pub fn add_action(d: &mut Drawing, name: &str, spec: &ActionSpec) -> Result<i32,
     let (h, id) = (a.d.new_handle(), a.graph.next_id());
     let (kind, cpp, element) = match spec {
         ActionSpec::Stretch { .. } => ("BLOCKSTRETCHACTION", "AcDbBlockStretchAction", a.element_name("Stretch")),
+        ActionSpec::Scale { .. } => ("BLOCKSCALEACTION", "AcDbBlockScaleAction", a.element_name("Scale")),
+        ActionSpec::Rotate { .. } => ("BLOCKROTATEACTION", "AcDbBlockRotationAction", a.element_name("Rotate")),
+        ActionSpec::Array { .. } => ("BLOCKARRAYACTION", "AcDbBlockArrayAction", a.element_name("Array")),
         // (A lookup action returned above.)
         ActionSpec::Move { .. } | ActionSpec::Lookup { .. } => ("BLOCKMOVEACTION", "AcDbBlockMoveAction", a.element_name("Move")),
     };
@@ -791,8 +899,49 @@ pub fn add_action(d: &mut Drawing, name: &str, spec: &ActionSpec) -> Result<i32,
     tags.extend([tag(100, "AcDbBlockAction"), tag(70, 0), tag(71, selection.len())]);
     tags.extend(selection.iter().map(|s| tag(330, s.hex())));
     point(&mut tags, 1010, at);
-    tags.push(tag(100, if kind == "BLOCKSTRETCHACTION" { "AcDbBlockStretchAction" } else { "AcDbBlockMoveAction" }));
-    tags.extend([tag(92, parameter), tag(301, connections[0]), tag(93, parameter), tag(302, connections[1])]);
+    match spec {
+        ActionSpec::Scale { .. } | ActionSpec::Rotate { .. } => {
+            let (dependent, pivot) = match spec {
+                ActionSpec::Scale { pivot, .. } => (false, *pivot),
+                _ => (true, at),
+            };
+            tags.extend([
+                tag(100, "AcDbBlockActionWithBasePt"),
+                tag(92, parameter),
+                tag(93, parameter),
+                tag(301, "UpdatedBaseX"),
+                tag(302, "UpdatedBaseY"),
+            ]);
+            point(&mut tags, 1011, Vec3::ZERO);
+            tags.push(tag(280, i32::from(dependent)));
+            point(&mut tags, 1012, pivot);
+            tags.extend([tag(100, cpp), tag(94, parameter)]);
+            if dependent {
+                tags.push(tag(303, "AngleDelta"));
+            } else {
+                tags.extend([tag(95, parameter), tag(96, parameter), tag(303, "Scale"), tag(304, "XScale"), tag(305, "YScale")]);
+            }
+        }
+        ActionSpec::Array { spacing, .. } => {
+            tags.extend([
+                tag(100, cpp),
+                tag(92, parameter),
+                tag(93, parameter),
+                tag(94, parameter),
+                tag(95, parameter),
+                tag(301, "Base"),
+                tag(302, "End"),
+                tag(303, "UpdatedBase"),
+                tag(304, "UpdatedEnd"),
+                real(140, 1.),
+                real(141, *spacing),
+            ]);
+        }
+        _ => {
+            tags.push(tag(100, cpp));
+            tags.extend([tag(92, parameter), tag(301, connections[0]), tag(93, parameter), tag(302, connections[1])]);
+        }
+    }
     if let ActionSpec::Stretch { frame, vertices, .. } = spec {
         if frame.len() < 2 || frame.len() > MAX_ACTION_ITEMS || frame.iter().any(|p| !p.is_finite()) {
             return Err("A stretch frame needs two corners or a polygon.".into());
@@ -811,7 +960,9 @@ pub fn add_action(d: &mut Drawing, name: &str, spec: &ActionSpec) -> Result<i32,
         }
         tags.push(tag(75, 0));
     }
-    tags.extend([real(140, 1.0), real(141, 0.0), tag(280, 0)]);
+    if matches!(spec, ActionSpec::Move { .. } | ActionSpec::Stretch { .. }) {
+        tags.extend([real(140, 1.0), real(141, 0.0), tag(280, 0)]);
+    }
     let node = a.node(kind, h, id, tags);
     a.graph.link(pindex, node, 1);
     a.class(kind, cpp);

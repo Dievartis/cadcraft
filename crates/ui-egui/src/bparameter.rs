@@ -12,7 +12,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let id = egui::Id::unique("block-repetition-settings");
     let (mut repeat, mut angle, mut spacing, mut count) = ctx.data_mut(|d| d.get_temp::<(bool, f64, f64, u32)>(id)).unwrap_or((false, 0., 600., 5));
     let mut apply = false;
-    egui::Window::new(crate::tl!("Block parameters")).open(open).resizable(false).default_width(360.0).show(ctx, |ui| {
+    egui::Window::new(crate::tl!("Block parameters")).open(open).resizable(true).vscroll(true).default_width(360.0).show(ctx, |ui| {
         ui.label(RichText::new(crate::tl!("Choose a parameter to add or edit in the block editor.")).color(t.text_dim));
         ui.add_space(8.0);
         for (icon, label, help, command) in [
@@ -22,19 +22,26 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 crate::tl!("Select the direction, enter the spacing and choose the number of occurrences."),
                 "repeat",
             ),
+            ("↔", crate::tl!("Linear parameter"), crate::tl!("Pick the endpoints of the adjustable distance."), "Linear"),
+            ("↻", crate::tl!("Rotation parameter"), crate::tl!("Pick the pivot and the reference direction."), "Rotation"),
+            (
+                "⚙",
+                crate::tl!("Add block action"),
+                crate::tl!("Select a parameter to add an action. Linear parameters support Scale and Array. Rotation parameters turn the selection."),
+                "baction",
+            ),
             ("•", crate::tl!("Position parameter"), crate::tl!("Place a point parameter to move an element in the block."), "Point"),
             ("↕", crate::tl!("Visibility parameter"), crate::tl!("Create visibility states for alternative block contents."), "Visibility"),
             ("≋", crate::tl!("Lookup table"), crate::tl!("Define a table that maps a property value to block dimensions."), "blookup"),
         ] {
             ui.horizontal(|ui| {
-                if ui.button(RichText::new(icon).size(18.0)).on_hover_text(help).clicked() {
+                if ui.button(format!("{icon}  {label}")).on_hover_text(help).clicked() {
                     if command == "repeat" {
                         repeat = !repeat;
                     } else {
                         launch = Some(command);
                     }
                 }
-                ui.label(label).on_hover_text(help);
             });
         }
         if repeat {
@@ -67,7 +74,7 @@ pub fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     if let Some(command) = launch {
         *open = false;
         app.ui.dialog = None;
-        if command == "blookup" {
+        if matches!(command, "blookup" | "baction") {
             app.start(command);
         } else {
             app.start("bparameter");
