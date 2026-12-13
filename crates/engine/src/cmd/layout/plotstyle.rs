@@ -273,7 +273,12 @@ fn run_stylesmanager(s: &mut Session, p: &Value) -> Result<Value> {
                 // without a space the cut leaves at the end, which `sanitized` trims), so a long
                 // name finds the style it was stored as and the reply finds the edited style.
                 let cut: String = sname.chars().take(255).collect();
-                let sname = cut.trim_end();
+                let normalized = if t.is_color_dependent() {
+                    cut.trim_end().strip_prefix("Color_").and_then(|s| s.parse::<u8>().ok()).filter(|i| *i > 0).map(|i| format!("Color_{i:03}"))
+                } else {
+                    None
+                };
+                let sname = normalized.as_deref().unwrap_or(cut.trim_end());
                 changed = Some(sname.to_string());
                 let idx = match t.styles.iter().position(|x| x.name.eq_ignore_ascii_case(sname)) {
                     Some(i) => i,

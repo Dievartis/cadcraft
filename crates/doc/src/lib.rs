@@ -26,9 +26,6 @@ mod ventilation;
 mod wall;
 mod wall_library;
 mod xclip;
-pub use opening::*;
-pub use wall::*;
-pub use wall_library::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 

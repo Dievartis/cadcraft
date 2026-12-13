@@ -366,7 +366,7 @@ impl Anchor {
         Anchor { x: 0, y: 1 },
         Anchor { x: 1, y: 1 },
         Anchor { x: -1, y: 0 },
-        Anchor { x: 0, y: 0 },
+        Self::CENTRE,
         Anchor { x: 1, y: 0 },
         Anchor { x: -1, y: -1 },
         Anchor { x: 0, y: -1 },

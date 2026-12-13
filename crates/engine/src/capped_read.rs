@@ -24,6 +24,10 @@ pub fn read_capped(path: &Path, max: usize) -> io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    if path.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
     let file = options.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {

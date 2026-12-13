@@ -283,11 +283,6 @@ pub fn locked_against_selection(d: &Drawing, e: &Entity) -> bool {
     d.locked_unselectable && d.layer(&e.common.layer).is_some_and(|l| l.locked)
 }
 
-/// `hs` without the objects on a locked layer that [`Drawing::locked_unselectable`] keeps from selection.
-pub(crate) fn unlocked(d: &Drawing, hs: Vec<Handle>) -> Vec<Handle> {
-    hs.into_iter().filter(|h| !d.entity(*h).is_some_and(|e| locked_against_selection(d, e))).collect()
-}
-
 /// Whether `e` is on one of the layers in `frozen`: the layers frozen in a layout viewport, which
 /// does not draw their objects. The names are compared as the renderer compares them.
 pub(crate) fn on_frozen_layer(frozen: &[String], e: &Entity) -> bool {

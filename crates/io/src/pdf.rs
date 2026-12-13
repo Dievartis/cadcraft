@@ -891,71 +891,6 @@ fn krilla_image(r: &std::sync::Arc<cadcraft_doc::Raster>, cache: &mut std::colle
     img
 }
 
-/// Draw a raster image onto the Y-up PDF surface, respecting its world-to-page transform,
-/// clip outlines and fade/transparency.
-fn draw_raster_image(
-    s: &mut Surface<'_>,
-    p: &SheetPage,
-    img: &cadcraft_render::DImage,
-    t: u8,
-    cache: &mut std::collections::HashMap<(usize, u32, u32), KrillaImage>,
-) {
-    let (w, h) = (img.raster.width(), img.raster.height());
-    if w == 0 || h == 0 {
-        return;
-    }
-    let Some(size) = Size::from_wh(w as f32, h as f32) else { return };
-    let scale = p.map.s * p.map.k;
-    let Some((ox, oy)) = coord(p.map.pt(img.origin)) else { return };
-    let Some((rx, ry)) = coord(img.right * scale) else { return };
-    let Some((dx, dy)) = coord(img.down * scale) else { return };
-    let det = rx * dy - ry * dx;
-    if !det.is_finite() || det == 0.0 {
-        return;
-    }
-    let mut clip_paths = Vec::with_capacity(img.clips.len());
-    for outline in &img.clips {
-        let mut pb = PathBuilder::new();
-        let mut count = 0usize;
-        for &q in outline {
-            let Some((x, y)) = coord(p.map.pt(q)) else { return };
-            if count == 0 {
-                pb.move_to(x, y);
-            } else {
-                pb.line_to(x, y);
-            }
-            count += 1;
-        }
-        if count < 3 {
-            return;
-        }
-        pb.close();
-        let Some(path) = pb.finish() else { return };
-        clip_paths.push(path);
-    }
-    let k_img = krilla_image(&img.raster, cache);
-    let clips_pushed = clip_paths.len();
-    for path in &clip_paths {
-        s.push_clip_path(path, &FillRule::EvenOdd);
-    }
-    s.push_transform(&Transform::from_row(rx, ry, dx, dy, ox, oy));
-    let op = opacity(t).get() * (1.0 - f32::from(img.fade.min(100)) / 100.0);
-    let pushed_opacity = if op < 1.0 {
-        s.push_opacity(NormalizedF32::new(op.max(0.0)).unwrap_or(NormalizedF32::ONE));
-        true
-    } else {
-        false
-    };
-    s.draw_image(k_img, size);
-    if pushed_opacity {
-        s.pop();
-    }
-    s.pop();
-    for _ in 0..clips_pushed {
-        s.pop();
-    }
-}
-
 /// Opacity of a transparency in percent.
 fn opacity(t: u8) -> NormalizedF32 {
     NormalizedF32::new(f32::from(100 - t.min(cadcraft_render::MAX_TRANSPARENCY)) / 100.0).unwrap_or(NormalizedF32::ONE)
@@ -1071,7 +1006,7 @@ fn marks(
             Kind::Image { index } => {
                 flush(s, &mut batch);
                 if let Some(image) = list.images.get(index as usize) {
-                    draw_image(s, image, prim.alpha(), &p.map);
+                    draw_image(s, image, prim.alpha(), &p.map, images);
                 }
             }
         }
@@ -1127,9 +1062,8 @@ fn underlay(s: &mut Surface<'_>, im: &crate::underlay_plot::PlotImage, m: &[f64;
 /// Paint a loaded raster image as a PDF image XObject.  The render list already contains the
 /// decoded pixels and the world-space pixel basis, so export does not need to reopen the source
 /// file (and remains usable for unsaved drawings and web builds).
-fn draw_image(s: &mut Surface<'_>, image: &DImage, alpha: u8, map: &Map) {
-    let rgba = image.raster.rgba().to_vec();
-    let bitmap = KrillaImage::from_rgba8(rgba, image.raster.width(), image.raster.height());
+fn draw_image(s: &mut Surface<'_>, image: &DImage, alpha: u8, map: &Map, cache: &mut std::collections::HashMap<(usize, u32, u32), KrillaImage>) {
+    let bitmap = krilla_image(&image.raster, cache);
     let origin = map.pt(image.origin);
     let right = map.pt(image.origin + image.right) - origin;
     let down = map.pt(image.origin + image.down) - origin;
