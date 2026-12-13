@@ -42,6 +42,7 @@ fn same(a: View, b: View) -> bool {
 
 #[test]
 fn the_view_on_screen_is_where_the_drawing_opens_again() {
+    cadcraft_io::dwg_worker::allow_in_process();
     hooks();
     let dir = TempDir::new("save-view-roundtrip");
     for name in ["plan.dxf", "plan.dwg"] {

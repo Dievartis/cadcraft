@@ -75,6 +75,7 @@ pub const DRAFTING: &[(&str, &[Tool], &[Tool])] = &[
             (Icon::Trim, "trim", "Trim"),
             (Icon::Fillet, "fillet", "Fillet"),
             (Icon::ArrayRect, "arrayrect", "Rectangular Array"),
+            (Icon::Text, "rename", "Rename"),
             (Icon::Mirror, "mirror", "Mirror"),
             (Icon::Scale, "scale", "Scale"),
             (Icon::Extend, "extend", "Extend"),

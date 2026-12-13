@@ -86,9 +86,11 @@ fn blocks_palette_offers_catalogue_sources_and_starts_parametric_placement() {
     h.run_steps(4);
     h.get_by_label("Trade Libraries").click();
     h.run_steps(4);
-    h.get_by_label("Furniture").click();
+    h.get_by_role_and_label(egui::Role::Button, "Furniture").click();
     h.run_steps(3);
     assert!(h.query_by_label("Living room").is_some(), "furniture keeps category navigation visible");
+    h.get_by_label("Living room").click();
+    h.run_steps(3);
     assert!(h.query_by_label("View").is_some());
     assert!(h.query_by_label("Filter").is_some());
     assert!(
@@ -252,7 +254,9 @@ fn verify_furniture_categories(h: &mut Harness<'static, CadApp>) {
 }
 
 fn verify_equipment_categories(h: &mut Harness<'static, CadApp>) {
-    h.get_by_label("Equipment").click();
+    h.get_by_role_and_label(egui::Role::Button, "Equipment").click();
+    h.run_steps(3);
+    h.get_by_label("Chillers").click();
     h.run_steps(3);
     assert!(h.query_by_label("Chiller 41.7 kW").is_some());
     assert!(h.query_by_label("VRV 4 CV").is_none());
@@ -278,10 +282,10 @@ fn verify_equipment_categories(h: &mut Harness<'static, CadApp>) {
     let first = h.get_by_label("Place Split outdoor 2 kW").rect();
     let last = h.get_by_label("Place Split outdoor 7.1 kW").rect();
     assert!(last.top() - first.bottom() < first.height(), "wrapped rows remain compact rather than reserving the viewport height");
-    h.get_by_label("Furniture").click();
+    h.get_by_role_and_label(egui::Role::Button, "Furniture").click();
     h.run_steps(3);
     assert!(h.query_by_label("Sofa, two seats").is_some());
-    h.get_by_label("Equipment").click();
+    h.get_by_role_and_label(egui::Role::Button, "Equipment").click();
     h.run_steps(3);
     assert!(h.query_by_label("Split outdoor 2 kW").is_some(), "each trade library retains its own active category");
 }
@@ -310,6 +314,8 @@ fn verify_combined_equipment(h: &mut Harness<'static, CadApp>) {
 
 fn verify_architecture_models(h: &mut Harness<'static, CadApp>) {
     use cadcraft_engine::doc::{OpeningKind, OpeningStyle};
+    h.get_by_label("Walls").click();
+    h.run_steps(3);
     assert!(h.query_by_label("Draw Wall").is_some());
     assert!(h.query_by_role_and_label(egui::Role::ComboBox, "Wall style").is_none(), "wall recipes use preview tiles in the explorer");
     h.get_by_label("Place Partition 72/48").click();

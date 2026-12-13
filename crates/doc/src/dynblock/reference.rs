@@ -114,6 +114,22 @@ fn value(o: &ForeignObject) -> Option<Value> {
     }
 }
 
+fn represented_block(d: &Drawing, objects: &HashMap<Handle, &ForeignObject>, rep: Handle) -> Option<String> {
+    let data = entry(objects, rep, "AcDbRepData").and_then(|h| objects.get(&h).copied())?;
+    let target = data.tags.iter().find(|t| t.code == 340).and_then(|t| Handle::parse_hex(&t.value))?;
+    let (kind, name) = d.foreign.targets.get(&target)?;
+    d.block(name).filter(|_| kind == "BLOCK_RECORD").map(|b| b.name.clone())
+}
+
+/// The named definition behind an evaluated INSERT, including one nested inside another block.
+pub fn representation_definition(d: &Drawing, e: &crate::Entity) -> Option<String> {
+    let EntityKind::Insert(_) = &e.kind else { return None };
+    let dict = d.foreign.entities.get(&e.handle)?.xdict?;
+    let objects = objects(d);
+    let rep = entry(&objects, dict, "AcDbBlockRepresentation")?;
+    represented_block(d, &objects, rep)
+}
+
 /// The dynamic block reference `insert` is, or `None` when it isn't one.
 pub fn reference(d: &Drawing, insert: Handle) -> Option<Reference> {
     let EntityKind::Insert(ins) = &d.entity(insert)?.kind else { return None };
@@ -125,10 +141,7 @@ pub fn reference(d: &Drawing, insert: Handle) -> Option<Reference> {
             .is_some()
             .then(|| Reference { definition: d.block(&ins.block).map_or_else(|| ins.block.clone(), |b| b.name.clone()), values: BTreeMap::new() });
     };
-    let data = entry(&objects, rep, "AcDbRepData").and_then(|h| objects.get(&h).copied())?;
-    let target = data.tags.iter().find(|t| t.code == 340).and_then(|t| Handle::parse_hex(&t.value))?;
-    let (kind, name) = d.foreign.targets.get(&target)?;
-    let definition = d.block(name).filter(|_| kind == "BLOCK_RECORD")?.name.clone();
+    let definition = represented_block(d, &objects, rep)?;
     let m = dynamic_block(d, &definition)?;
     let mut values = BTreeMap::new();
     let cache = entry(&objects, rep, "AppDataCache").and_then(|c| entry(&objects, c, "ACAD_ENHANCEDBLOCKDATA"));

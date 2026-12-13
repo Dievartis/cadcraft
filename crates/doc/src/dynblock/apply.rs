@@ -492,15 +492,14 @@ pub fn set_property(d: &mut Drawing, insert: Handle, name: &str, value: &str) ->
                 return Err(format!("\"{value}\" is not a value of {label}."));
             }
         }
-        // AutoCAD takes a distance of 0 (a value list can offer it), not one below.
         (ParameterKind::Linear { values, from_midpoint, base: hb, end: he, .. }, None) => {
             let typed = number(value)? / sx;
-            if typed < 0.0 {
-                return Err(format!("{name} can't be less than 0."));
+            if typed <= 0.0 {
+                return Err(format!("{name} must be more than 0."));
             }
             let dist = allowed(values, typed);
-            if !(dist >= 0.0 && dist.is_finite()) {
-                return Err(format!("{name} can't be less than 0."));
+            if !(dist > 0.0 && dist.is_finite()) {
+                return Err(format!("{name} must be more than 0."));
             }
             let Some(Val::Points(b, e)) = current(&m, &r.values, p.node) else { return Err(format!("{name} has no points.")) };
             let (b2, e2) = linear_points(b, e, dist, *from_midpoint, *he - *hb);
@@ -838,6 +837,36 @@ fn move_entity(e: &mut Entity, vertices: Option<&[i32]>, v: Vec2) {
                 }
             }
         }
+        (EntityKind::Wipeout(w), Some(idx)) => {
+            for i in idx {
+                if let Ok(i) = usize::try_from(*i)
+                    && let Some(p) = w.vertices().get(i).copied()
+                {
+                    w.set_vertex(i, p + v);
+                }
+            }
+        }
+        (EntityKind::Arc(a), Some(idx)) => {
+            let arc = cadcraft_geom::Arc::new(a.center.xy(), a.radius, a.start, a.end);
+            let mut start = arc.start_point();
+            let mut end = arc.end_point();
+            let height = arc.radius * (1.0 - (arc.sweep() / 2.0).cos());
+            if idx.contains(&0) {
+                start += v;
+            }
+            if idx.contains(&1) {
+                end += v;
+            }
+            if start.dist(end) > 1e-12 {
+                let mid = (start + end) * 0.5 - (end - start).normalized().perp() * height;
+                if let Some(new_arc) = cadcraft_geom::Arc::from_3_points(start, mid, end) {
+                    a.center = new_arc.center.to3(a.center.z);
+                    a.radius = new_arc.radius;
+                    a.start = new_arc.start;
+                    a.end = new_arc.end;
+                }
+            }
+        }
         _ => e.kind.transform(&Mat3::translate(v)),
     }
 }
@@ -1116,7 +1145,14 @@ impl ActionRun<'_> {
             // stored list.
             let idx = match self.def.entities.get(*h).map(|e| (&e.kind, e.common.extrusion)) {
                 Some((EntityKind::Line(l), _)) if framed => inside(frame, [l.a.xy(), l.b.xy()].into_iter()),
+                Some((EntityKind::Wipeout(w), _)) if framed => inside(frame, w.vertices().iter().copied()),
+                Some((EntityKind::Wipeout(_), _)) => None,
                 Some((EntityKind::LwPolyline(pl), n)) if framed && n.x == 0.0 && n.y == 0.0 => inside(frame, pl.vertices.iter().map(|v| v.p)),
+                Some((EntityKind::Arc(a), n)) if framed && n.x == 0.0 && n.y == 0.0 => {
+                    let arc = cadcraft_geom::Arc::new(a.center.xy(), a.radius, a.start, a.end);
+                    inside(frame, [arc.start_point(), arc.end_point()].into_iter())
+                }
+                Some((EntityKind::Arc(_), _)) => None,
                 _ => vtx_by_handle.get(h).map(|i| (*i).clone()),
             };
             self.moves.entry(c).or_default().push(Op::Move(idx, v));
@@ -1272,6 +1308,24 @@ fn apply(
             _ => None,
         })
         .collect();
+    // Keep each source line's endpoints before and after the change for associative loops.
+    let line_points: HashMap<Handle, [(Vec2, Vec2); 2]> = src
+        .entities
+        .iter()
+        .filter_map(|e| {
+            let EntityKind::Line(before) = &e.kind else { return None };
+            let mut after: Entity = (**e).clone();
+            for op in moves.get(&e.handle).into_iter().flatten() {
+                match op {
+                    Op::Move(idx, v) => move_entity(&mut after, idx.as_deref(), *v),
+                    Op::Transform(t) => after.kind.transform(t),
+                }
+            }
+            let EntityKind::Line(after) = &after.kind else { return None };
+            Some((e.handle, [(before.a.xy(), after.a.xy()), (before.b.xy(), after.b.xy())]))
+        })
+        .collect();
+    let mut line_refill_budget = 4_000_000usize;
     for e in src.entities.iter() {
         let Some(nh) = copies.get(&e.handle).copied() else { continue };
         let mut c: Entity = (**e).clone();
@@ -1296,8 +1350,13 @@ fn apply(
                 },
             }
         }
-        if let EntityKind::Hatch(h) = &mut c.kind {
-            for l in &mut h.loops {
+        if let (EntityKind::Hatch(h), EntityKind::Hatch(before)) = (&mut c.kind, &e.kind) {
+            for (l, old_loop) in h.loops.iter_mut().zip(&before.loops) {
+                if before.associative
+                    && let Some(vertices) = refill_line_loop(&old_loop.vertices, &old_loop.sources, &line_points, &mut line_refill_budget)
+                {
+                    l.vertices = vertices;
+                }
                 l.sources = l.sources.iter().map(|s| copies.get(s).copied().unwrap_or(*s)).collect();
             }
         }
@@ -1469,6 +1528,57 @@ fn array_offsets(kind: &ParameterKind, b: Vec3, e: Vec3, column: f64, row: f64) 
         }
         _ => Ok(Vec::new()),
     }
+}
+
+/// Reconstruct a straight-sided associative loop from corresponding old and new line endpoints.
+/// Keep the existing loop if an endpoint cannot be matched reliably. Bound the total work.
+fn refill_line_loop(
+    vertices: &[cadcraft_geom::PolyVertex],
+    sources: &[Handle],
+    lines: &HashMap<Handle, [(Vec2, Vec2); 2]>,
+    budget: &mut usize,
+) -> Option<Vec<cadcraft_geom::PolyVertex>> {
+    if sources.len() < 2 || vertices.len() < 3 || vertices.iter().any(|v| v.bulge != 0.0) {
+        return None;
+    }
+    let work = sources.len().checked_mul(2)?.checked_mul(vertices.len())?;
+    *budget = budget.checked_sub(work)?;
+    let mut endpoints = Vec::new();
+    for source in sources {
+        endpoints.extend_from_slice(lines.get(source)?);
+    }
+    let scale = endpoints.iter().fold(1.0_f64, |s, (p, _)| s.max(p.x.abs()).max(p.y.abs()));
+    let tolerance = scale * 1e-9;
+    let mut result = vertices.to_vec();
+    for vertex in &mut result {
+        let mut count = 0;
+        let mut best: Option<(f64, Vec2)> = None;
+        let mut ambiguous = false;
+        for (old, new) in &endpoints {
+            let distance = old.dist(vertex.p);
+            if distance > tolerance || !distance.is_finite() || !new.is_finite() {
+                continue;
+            }
+            count += 1;
+            if count > 16 {
+                return None;
+            }
+            match best {
+                None => best = Some((distance, *new)),
+                Some((d, _)) if distance < d => {
+                    best = Some((distance, *new));
+                    ambiguous = false;
+                }
+                Some((d, p)) if distance == d && p.dist(*new) > tolerance => ambiguous = true,
+                _ => {}
+            }
+        }
+        if ambiguous {
+            return None;
+        }
+        vertex.p = best?.1;
+    }
+    Some(result)
 }
 
 /// Associative hatches of block `b` whose loop is one closed polyline of the block take its

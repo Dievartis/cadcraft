@@ -749,7 +749,7 @@ mod rgb_tests {
         let saved = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         let (_, _, rgba) = cadcraft_io::pdf_read::render_page(&saved, 1, 1200).unwrap();
-        assert!(rgba.chunks_exact(4).any(|c| c[..3] == [191, 20, 96]), "printed PDF colour");
+        assert!(rgba.as_chunks::<4>().0.iter().any(|c| c[..3] == [191, 20, 96]), "printed PDF colour");
         let bytes = cadcraft_io::plotter::plot(d, &Space::Model, &json!({"output":"svg","plotStyleTable":table})).unwrap();
         let svg = String::from_utf8(bytes).unwrap().to_lowercase();
         assert!(svg.contains("#bf1460") && svg.contains("#3478b7") && !svg.contains("#3478b6"), "{svg}");

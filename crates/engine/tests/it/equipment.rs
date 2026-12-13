@@ -364,6 +364,7 @@ fn the_charge_of_a_refrigerant_system_is_checked_against_the_rooms_it_serves() {
 
 #[test]
 fn an_equipment_is_kept_as_a_model_of_the_drawing_and_the_drawing_gives_it_by_name_and_keeps_it_in_the_file() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let mut s = metric();
     let a = s
         .execute("equipmentadd", &json!({"at": [0, 0], "model": "Cassette 600 3.5 kW", "weight": 22, "connections": "1/4 - 3/8", "name": "UI9"}))

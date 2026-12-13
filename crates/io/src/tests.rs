@@ -1139,6 +1139,7 @@ fn sheet_and_floating_viewport_through_dwg(version: Version) -> Vec<(u32, f64)> 
 /// reading a DWG leaves a right numbering alone.
 #[test]
 fn the_sheet_viewport_stays_the_sheet_through_dwg() {
+    crate::dwg_worker::allow_in_process();
     for version in Version::ALL {
         assert_eq!(sheet_and_floating_viewport_through_dwg(version), [(1, 320.0), (2, 200.0)], "{version:?}");
     }

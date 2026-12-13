@@ -96,9 +96,10 @@ pub(crate) fn paste(s: &mut Session, m: &Mat3) -> Result<Vec<Handle>> {
     let ents = s.clipboard.clone();
     let defs = s.clipboard_source.as_ref().map(|c| c.defs.clone());
     let space = s.space();
-    let d = s.doc_mut()?;
+    let mut staged = s.doc()?.clone();
+    let d = &mut staged;
     let mut raster_map = HashMap::new();
-    let renames = defs.as_deref().map(|x| merge(d, x, &mut raster_map)).unwrap_or_default();
+    let mut renames = defs.as_deref().map(|x| merge(d, x, &mut raster_map)).unwrap_or_default();
     let mut out = Vec::new();
     for e in &ents {
         let mut e = adopt(d, defs.as_deref(), e, &renames, &mut raster_map);
@@ -110,8 +111,11 @@ pub(crate) fn paste(s: &mut Session, m: &Mat3) -> Result<Vec<Handle>> {
         }
     }
     if let Some(defs) = defs.as_deref() {
+        renames.handles.extend(ents.iter().map(|e| e.handle).zip(out.iter().copied()));
+        cadcraft_doc::dynblock::transfer(defs, d, &renames.exact, renames.handles).map_err(crate::EngineError::Other)?;
         copy_groups(d, defs, ents.iter().map(|e| e.handle).zip(out.iter().copied()).collect());
     }
+    *s.doc_mut()? = staged;
     s.set_selection(out.clone());
     Ok(out)
 }
@@ -125,9 +129,10 @@ pub(crate) fn paste_block(s: &mut Session, at: Vec2) -> Result<Handle> {
     }
     let defs = s.clipboard_source.as_ref().map(|c| c.defs.clone());
     let base = s.clipboard_base;
-    let d = s.doc_mut()?;
+    let mut staged = s.doc()?.clone();
+    let d = &mut staged;
     let mut raster_map = HashMap::new();
-    let renames = defs.as_deref().map(|x| merge(d, x, &mut raster_map)).unwrap_or_default();
+    let mut renames = defs.as_deref().map(|x| merge(d, x, &mut raster_map)).unwrap_or_default();
     let seed = d.handseed;
     let name = (0..1_000_000u64)
         .map(|i| format!("A$C{:08X}", seed.wrapping_add(i) & 0xFFFF_FFFF))
@@ -136,11 +141,17 @@ pub(crate) fn paste_block(s: &mut Session, at: Vec2) -> Result<Handle> {
     let mut b = Block::new(&name);
     b.base = base.to3(0.0);
     for e in &ents {
+        let old = e.handle;
         let e = adopt(d, defs.as_deref(), e, &renames, &mut raster_map);
+        renames.handles.insert(old, e.handle);
         d.ensure_layer(&e.common.layer);
         b.entities.push(e);
     }
     d.blocks.insert(name.clone(), Arc::new(b));
+    if let Some(defs) = defs {
+        cadcraft_doc::dynblock::transfer(&defs, d, &renames.exact, renames.handles).map_err(crate::EngineError::Other)?;
+    }
+    *s.doc_mut()? = staged;
     let h = super::blocks::insert(s, &name, at, 1.0, 0.0, &serde_json::Map::new())?;
     s.set_selection(vec![h]);
     Ok(h)
@@ -156,7 +167,7 @@ pub fn system_text(s: &Session) -> Option<String> {
     let mut d = Drawing::new_imperial();
     let defs = s.clipboard_source.as_ref().map(|c| c.defs.as_ref());
     let mut raster_map = HashMap::new();
-    let renames = match &s.clipboard_source {
+    let mut renames = match &s.clipboard_source {
         Some(c) => {
             d.header = c.defs.header.clone();
             merge(&mut d, &c.defs, &mut raster_map)
@@ -172,6 +183,8 @@ pub fn system_text(s: &Session) -> Option<String> {
         d.model.push(e);
     }
     if let Some(defs) = defs {
+        renames.handles.extend(&handles);
+        cadcraft_doc::dynblock::transfer(defs, &mut d, &renames.exact, renames.handles).ok()?;
         copy_groups(&mut d, defs, handles);
     }
     let bytes = (hooks.write)(&d, "clipboard.dxf").ok()?;
@@ -268,6 +281,8 @@ impl Used {
 fn defs_for(src: &Drawing, ents: &[Entity]) -> Drawing {
     let mut used = Used::default();
     let mut frontier: Vec<String> = ents.iter().flat_map(|e| used.note(e)).collect();
+    let definition = |e: &Entity| cadcraft_doc::dynblock::representation_definition(src, e);
+    frontier.extend(ents.iter().filter_map(definition));
     let mut walked = 0usize;
     while let Some(name) = frontier.pop() {
         if !used.blocks.insert(up(&name)) {
@@ -280,6 +295,7 @@ fn defs_for(src: &Drawing, ents: &[Entity]) -> Drawing {
                 break;
             }
             frontier.extend(used.note(e));
+            frontier.extend(definition(e));
         }
     }
     // Records referenced by other records.
@@ -302,6 +318,7 @@ fn defs_for(src: &Drawing, ents: &[Entity]) -> Drawing {
     let handles: HashSet<_> = ents.iter().map(|e| e.handle).collect();
     d.groups = src.groups.iter().filter(|g| !g.members.is_empty() && g.members.iter().all(|h| handles.contains(h))).cloned().collect();
     d.header = src.header.clone();
+    d.foreign = src.foreign.clone();
     d.layers = pick(&src.layers, &used.layers, |l| &l.name);
     d.linetypes = pick(&src.linetypes, &used.linetypes, |l| &l.name);
     d.text_styles = pick(&src.text_styles, &used.text_styles, |t| &t.name);
@@ -342,6 +359,7 @@ fn copy_groups(target: &mut Drawing, source: &Drawing, handles: HashMap<Handle, 
 struct Renames {
     exact: BTreeMap<String, String>,
     lower: HashMap<String, Option<String>>,
+    handles: HashMap<Handle, Handle>,
 }
 
 /// Add `defs`' table records and blocks that `d` doesn't have. Returns the blocks copied, from
@@ -359,14 +377,16 @@ fn merge(d: &mut Drawing, defs: &Drawing, raster_map: &mut HashMap<String, Strin
     for k in defs.blocks.keys() {
         lower.entry(k.to_ascii_lowercase()).or_insert_with(|| exact.get(k).cloned());
     }
-    let renames = Renames { exact, lower };
+    let mut renames = Renames { exact, lower, handles: HashMap::new() };
     for (from, to) in &renames.exact {
         let Some(b) = defs.blocks.get(from) else { continue };
         let mut nb = (**b).clone();
         nb.name = to.clone();
         nb.entities = Default::default();
         for e in b.entities.iter() {
+            let old = e.handle;
             let e = adopt(d, Some(defs), e, &renames, raster_map);
+            renames.handles.insert(old, e.handle);
             d.ensure_layer(&e.common.layer);
             nb.entities.push(e);
         }

@@ -115,13 +115,13 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     let mut st = kept.unwrap_or_else(|| {
         // An existing MTEXT (TEXTEDIT) starts with its contents and their formats.
         let mut fmt = if mt.contents.is_empty() { Formatted::default() } else { Formatted::from_contents_with_height(&mt.contents, Some(mt.height)) };
-        if let Some(f) = app.session.doc().ok().and_then(|d| d.text_style(&mt.style).map(|s| s.font.clone())) {
-            if !f.trim().is_empty() {
-                fmt.base_font = match cadcraft_fonts::TextFont::resolve(&f) {
-                    cadcraft_fonts::TextFont::Outline(face) => face.family_name().unwrap_or(f),
-                    _ => f,
-                };
-            }
+        if let Some(f) = app.session.doc().ok().and_then(|d| d.text_style(&mt.style).map(|s| s.font.clone()))
+            && !f.trim().is_empty()
+        {
+            fmt.base_font = match cadcraft_fonts::TextFont::resolve(&f) {
+                cadcraft_fonts::TextFont::Outline(face) => face.family_name().unwrap_or(f),
+                _ => f,
+            };
         }
         // An existing text opens with the caret at its end.
         let caret = (!fmt.is_empty()).then(|| fmt.len());

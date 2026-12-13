@@ -122,6 +122,43 @@ impl Foreign {
             && self.appids.is_empty()
     }
 
+    /// Re-key what is kept for the record named `from` under each of `kinds` (e.g. `["LAYER"]`, or
+    /// `["BLOCK_RECORD", "BLOCK", "ENDBLK"]` for a block) to the name `to`, after a rename: its
+    /// extras ([`Foreign::records`]) and the roles of its file handles ([`Foreign::targets`]), so
+    /// saving writes its xdata, extension dictionary and reactors on the renamed record. Names
+    /// compare trimmed and upper-case, as the reader keys them, so a rename that only changes case
+    /// changes nothing.
+    pub fn rename(&mut self, kinds: &[&str], from: &str, to: &str) {
+        let (from, to) = (from.trim().to_ascii_uppercase(), to.trim().to_ascii_uppercase());
+        if from == to {
+            return;
+        }
+        for kind in kinds {
+            let old: ForeignKey = ((*kind).to_string(), from.clone());
+            let new: ForeignKey = ((*kind).to_string(), to.clone());
+            if let Some(extra) = self.records.remove(&old) {
+                self.records.insert(new.clone(), extra);
+            }
+            self.targets.values_mut().chain(self.handles.values_mut()).filter(|k| **k == old).for_each(|k| *k = new.clone());
+        }
+    }
+
+    /// Whether anything is kept for the record named `from` under one of `kinds`: what
+    /// [`Foreign::rename`] would re-key.
+    pub fn names(&self, kinds: &[&str], from: &str) -> bool {
+        let from = from.trim().to_ascii_uppercase();
+        let hit = |k: &ForeignKey| k.1 == from && kinds.contains(&k.0.as_str());
+        self.records.keys().any(hit) || self.targets.values().any(hit) || self.handles.values().any(hit)
+    }
+
+    /// [`Foreign::rename`] on a drawing's shared copy, which is cloned only when it keeps
+    /// something for the renamed record and the name really changes (not only its case).
+    pub fn rename_shared(this: &mut std::sync::Arc<Foreign>, kinds: &[&str], from: &str, to: &str) {
+        if !from.trim().eq_ignore_ascii_case(to.trim()) && this.names(kinds, from) {
+            std::sync::Arc::make_mut(this).rename(kinds, from, to);
+        }
+    }
+
     /// The entities with a geometry record in the data store: an `ACDSRECORD` naming the entity
     /// (320) that holds its `ASM_Data`. A 320 without one doesn't keep an entity's geometry.
     pub fn data_store_entities(&self) -> std::collections::BTreeSet<Handle> {

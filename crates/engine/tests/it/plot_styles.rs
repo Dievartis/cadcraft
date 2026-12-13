@@ -87,7 +87,7 @@ fn stylesmanager_creates_edits_saves_and_loads_tables() {
     // Grayscale must be stored and survive a subsequent read.
     s.execute("stylesmanager", &json!({"action": "set", "name": "monochrome.ctb", "style": {"name": "Color_1", "grayscale": true}})).unwrap();
     let table = s.execute("stylesmanager", &json!({"action": "get", "name": "monochrome.ctb"})).unwrap();
-    let style = table["styles"].as_array().unwrap().iter().find(|v| v["name"] == "Color_1").unwrap();
+    let style = table["styles"].as_array().unwrap().iter().find(|v| v["name"] == "Color_001").unwrap();
     assert_eq!(style["grayscale"], true);
     s.execute("stylesmanager", &json!({"action": "set", "name": "monochrome.ctb", "style": {"name": "Color_1", "grayscale": false}})).unwrap();
     // Save as text, delete, load back.
@@ -148,14 +148,14 @@ fn stylesmanager_set_replies_with_the_change_not_the_whole_table() {
     let set = json!({"action": "set", "name": "monochrome.ctb", "style": {"name": "Color_13", "lineweight": 0.3}});
     let r = s.execute("stylesmanager", &set).unwrap();
     assert_eq!(r["name"], "monochrome.ctb", "{r}");
-    assert_eq!((r["style"]["name"].as_str(), r["style"]["lineweight"].as_u64()), (Some("Color_13"), Some(30)), "{r}");
+    assert_eq!((r["style"]["name"].as_str(), r["style"]["lineweight"].as_u64()), (Some("Color_013"), Some(30)), "{r}");
     // Only the change: no table summary, no other style.
     let keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["name", "style"], "{r}");
     assert!(r.to_string().len() < 1000, "the reply is short, not the 255-style table: {} bytes", r.to_string().len());
     // The edit is in the drawing.
     let got = s.execute("stylesmanager", &json!({"action": "get", "name": "monochrome.ctb"})).unwrap();
-    let c13 = got["styles"].as_array().unwrap().iter().find(|v| v["name"] == "Color_13").unwrap();
+    let c13 = got["styles"].as_array().unwrap().iter().find(|v| v["name"] == "Color_013").unwrap();
     assert_eq!(c13["lineweight"], 30);
     // Removing a style of a named table names what went.
     s.execute("stylesmanager", &json!({"action": "new", "name": "office", "kind": "named"})).unwrap();

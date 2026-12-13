@@ -33,13 +33,17 @@ fn owner_of(o: &ForeignObject) -> Option<Handle> {
 }
 
 /// `root` and the objects it owns, directly or not (at most [`MAX_COPIED`]).
-fn owned_subtree(d: &Drawing, root: Handle) -> Vec<Handle> {
+fn children_by_owner(d: &Drawing) -> HashMap<Handle, Vec<Handle>> {
     let mut children: HashMap<Handle, Vec<Handle>> = HashMap::new();
     for o in &d.foreign.objects {
         if let Some(owner) = owner_of(o) {
             children.entry(owner).or_default().push(o.handle);
         }
     }
+    children
+}
+
+fn descendants(children: &HashMap<Handle, Vec<Handle>>, root: Handle) -> Vec<Handle> {
     let mut out = vec![root];
     let mut seen: HashSet<Handle> = HashSet::from([root]);
     let mut at = 0;
@@ -52,6 +56,10 @@ fn owned_subtree(d: &Drawing, root: Handle) -> Vec<Handle> {
         }
     }
     out
+}
+
+fn owned_subtree(d: &Drawing, root: Handle) -> Vec<Handle> {
+    descendants(&children_by_owner(d), root)
 }
 
 /// [`owned_subtree`], refused when it reaches [`MAX_COPIED`]: a copy of only part of it would keep
@@ -222,4 +230,102 @@ pub fn copy_definition(d: &mut Drawing, from: &str, to: &str, store: &mut Entity
     let made = store.iter().filter_map(|e| Some((e.handle, *map.get(&e.handle)?))).collect();
     *store = entities;
     Ok(made)
+}
+
+/// Carry dynamic definitions and per-insert values between drawings, translating the
+/// source handles only after every block and entity has received its destination handle.
+pub fn transfer(
+    src: &Drawing,
+    dst: &mut Drawing,
+    blocks: &std::collections::BTreeMap<String, String>,
+    mut handles: HashMap<Handle, Handle>,
+) -> Result<(), String> {
+    let key = |name: &str| ("BLOCK_RECORD".to_string(), name.to_ascii_uppercase());
+    let mut records = Vec::new();
+    let mut inserts = Vec::new();
+    let mut roots = HashSet::new();
+    for (from, to) in blocks {
+        let Some(extra) = src.foreign.records.get(&key(from)) else { continue };
+        if !extra.xdata.iter().any(|t| t.code == 1001 && t.value.starts_with("AcDbBlockRep"))
+            && extra.xdict.and_then(|h| dict_entry(src, h, "ACAD_ENHANCEDBLOCK")).is_none()
+        {
+            continue;
+        }
+        roots.extend(extra.xdict);
+        records.push((to.clone(), extra.clone()));
+    }
+    for (&old, &new) in &handles {
+        let Some(extra) = src.foreign.entities.get(&old) else { continue };
+        if extra.xdict.and_then(|h| dict_entry(src, h, "AcDbBlockRepresentation")).is_some() {
+            roots.extend(extra.xdict);
+            inserts.push((new, extra.clone()));
+        } else if extra.xdata.iter().any(|t| t.code == 1001 && t.value.eq_ignore_ascii_case(ETAG)) {
+            let mut copy = extra.clone();
+            copy.xdict = None;
+            inserts.push((new, copy));
+        }
+    }
+    if records.is_empty() && inserts.is_empty() {
+        return Ok(());
+    }
+    let mut owned = HashSet::new();
+    let children = children_by_owner(src);
+    for root in roots {
+        let branch = descendants(&children, root);
+        if branch.len() >= MAX_COPIED {
+            return Err(format!("Too many objects in dynamic block data (limit {MAX_COPIED})."));
+        }
+        owned.extend(branch);
+    }
+    for (old, (kind, name)) in &src.foreign.targets {
+        if kind != "BLOCK_RECORD" {
+            continue;
+        }
+        let to = blocks.iter().find(|(from, _)| from.eq_ignore_ascii_case(name)).map(|(_, to)| to.as_str()).unwrap_or(name);
+        if dst.block(to).is_some() {
+            handles.insert(*old, record_handle(dst, &to.to_ascii_uppercase()));
+        }
+    }
+    for o in src.foreign.objects.iter().filter(|o| owned.contains(&o.handle)) {
+        handles.insert(o.handle, dst.new_handle());
+    }
+    let translate = |tags: &mut [RawTag]| {
+        for t in tags.iter_mut().filter(|t| is_handle_code(t.code) || t.code == 1005) {
+            if let Some(h) = Handle::parse_hex(&t.value) {
+                t.value = handles.get(&h).copied().unwrap_or(Handle(0)).hex();
+            }
+        }
+    };
+    let f = std::sync::Arc::make_mut(&mut dst.foreign);
+    for o in src.foreign.objects.iter().filter(|o| owned.contains(&o.handle)) {
+        let mut copy = o.clone();
+        translate(&mut copy.tags);
+        copy.handle = handles[&o.handle];
+        f.objects.push(copy);
+    }
+    let remap_extra = |mut extra: ForeignExtra| {
+        extra.xdict = extra.xdict.and_then(|h| handles.get(&h).copied());
+        extra.reactors = extra.reactors.iter().filter_map(|h| handles.get(h).copied()).collect();
+        translate(&mut extra.xdata);
+        translate(&mut extra.props);
+        translate(&mut extra.tail);
+        extra
+    };
+    for (to, extra) in records {
+        let mut x = remap_extra(extra);
+        if let Some(dict) = x.xdict {
+            rename_in_xdata(&mut x.xdata, &to, &guid(&to, dict));
+        }
+        f.records.insert(key(&to), x);
+    }
+    for (h, extra) in inserts {
+        f.entities.insert(h, remap_extra(extra));
+    }
+    for class in &src.foreign.classes {
+        let name = class.iter().find(|t| t.code == 1);
+        if name.is_some() && !f.classes.iter().any(|c| c.iter().find(|t| t.code == 1) == name) {
+            f.classes.push(class.clone());
+        }
+    }
+    Ok(())
 }

@@ -54,6 +54,20 @@ pub(super) fn block(s: &mut Session, from: &str, to: &str) -> Result<()> {
     let mut b = d.blocks.remove(&key).ok_or_else(|| bad("rename", "no such block"))?;
     Arc::make_mut(&mut b).name = to.clone();
     d.blocks.insert(to.clone(), b);
+    cadcraft_doc::foreign::Foreign::rename_shared(&mut d.foreign, &["BLOCK_RECORD", "BLOCK", "ENDBLK"], &key, &to);
+    let record = ("BLOCK_RECORD".to_string(), to.to_ascii_uppercase());
+    if d.foreign.records.contains_key(&record)
+        && let Some(extra) = Arc::make_mut(&mut d.foreign).records.get_mut(&record)
+    {
+        let mut true_name = false;
+        for tag in &mut extra.xdata {
+            if tag.code == 1001 {
+                true_name = tag.value.eq_ignore_ascii_case("AcDbDynamicBlockTrueName");
+            } else if true_name && tag.code == 1000 {
+                tag.value.clone_from(&to);
+            }
+        }
+    }
     let uses = |k: &EntityKind| match k {
         EntityKind::Insert(i) => i.block.eq_ignore_ascii_case(&key),
         EntityKind::MLeader(m) => m.block.as_ref().is_some_and(|b| b.block.eq_ignore_ascii_case(&key)),

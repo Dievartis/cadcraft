@@ -36,6 +36,7 @@ fn the_wall(d: &Drawing) -> (cadcraft_doc::Handle, WallParams) {
 
 #[test]
 fn a_wall_and_the_wall_styles_survive_dxf_and_dwg() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let (d, p) = drawing();
     let (_, saved) = the_wall(&d);
     for name in ["wall.dxf", "wall.dwg"] {
@@ -67,6 +68,7 @@ fn other_programs_see_an_ordinary_block_with_its_application_registered() {
 
 #[test]
 fn joined_walls_survive_dxf_and_dwg_still_joined() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let (mut d, p) = drawing();
     // A second wall in an L with the first one's start.
     let mut q = p.clone();
@@ -100,6 +102,7 @@ fn with_openings() -> Drawing {
 
 #[test]
 fn openings_and_the_cuts_they_make_survive_dxf_and_dwg() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let d = with_openings();
     let (_, saved) = the_wall(&d);
     assert_eq!(saved.joints.openings.len(), 2, "the wall is cut twice");

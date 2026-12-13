@@ -696,8 +696,21 @@ fn finish(
     let visible = |p: Vec2| p.is_finite() && clip.is_none_or(|c| c.contains(p));
     let mut hits: Vec<SnapHit> =
         cands.into_iter().filter(|(_, p)| visible(*p) && p.dist(cursor) <= aperture).map(|(m, p)| SnapHit::plain(m, p)).collect();
-    if base.is_none() && deferred {
-        hits.extend(deferred_hits(near_prims, cursor, aperture, osmode, clip));
+    if osmode & mode::CEN != 0 {
+        for p in near_prims {
+            let (center, nearest) = match p {
+                Prim::Circle(c) => (c.center, c.closest(cursor)),
+                Prim::Seg(Segment::Arc { arc, .. }) => (arc.center, arc.closest(cursor)),
+                _ => continue,
+            };
+            if visible(center) && nearest.dist(cursor) <= aperture {
+                hits.push(SnapHit::plain(mode::CEN, center));
+            }
+        }
+    }
+    if deferred {
+        let modes = if base.is_some() { osmode & mode::TAN } else { osmode };
+        hits.extend(deferred_hits(near_prims, cursor, aperture, modes, clip));
     }
     if osmode & mode::NEA != 0 {
         // The closest point of all nearby objects, whatever their drawing order.
