@@ -806,6 +806,7 @@ pub use cadcraft_doc::turn_lightness;
 pub fn read_pdf(path: &str) -> Result<Vec<u8>> {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        crate::file_access::check_read(path).map_err(|e| bad("pdfattach", e))?;
         // A pipe or a device is refused without waiting on it, and no more than the cap is read.
         let cap = usize::try_from(MAX_PDF_BYTES).unwrap_or(usize::MAX);
         crate::capped_read::read_capped(std::path::Path::new(path), cap).map_err(|e| match e.kind() {

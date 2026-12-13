@@ -40,6 +40,7 @@ fn drawing() -> (Drawing, SpaceParams, TerminalParams) {
 
 #[test]
 fn spaces_terminals_and_models_survive_dxf_and_dwg() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let (d, space, terminal) = drawing();
     for name in ["hvac.dxf", "hvac.dwg"] {
         let bytes = cadcraft_io::write(&d, name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -165,6 +166,7 @@ fn ducted() -> Drawing {
 
 #[test]
 fn ducts_and_units_survive_dxf_and_dwg_and_the_network_is_read_back() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let d = ducted();
     let want = d.duct_networks().expect("network");
     assert_eq!(want[0].network.segments.len(), 3);
@@ -191,6 +193,7 @@ fn other_programs_see_the_duct_applications_registered() {
 
 #[test]
 fn a_riser_survives_dxf_and_dwg_and_its_application_is_registered() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let mut d = Drawing::new_metric();
     let p = RiserParams {
         name: "VMC 3".into(),
@@ -221,6 +224,7 @@ fn a_riser_survives_dxf_and_dwg_and_its_application_is_registered() {
 
 #[test]
 fn an_equipment_survives_dxf_and_dwg_and_its_application_is_registered() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let model = equipment_model_named(&cadcraft_doc::standard_equipment_models(), "Heat-pump chiller 87 kW").unwrap();
     let mut p = EquipmentParams::from_model(&model, "PAC1", HvacUnits::default());
     p.weight_kg = Some(800.0);
@@ -239,6 +243,7 @@ fn an_equipment_survives_dxf_and_dwg_and_its_application_is_registered() {
 
 #[test]
 fn a_pipework_part_and_the_models_of_the_drawing_survive_dxf_and_dwg_and_its_application_is_registered() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let mut d = Drawing::new_metric();
     let lib = d.part_entry_named("Balancing valve (TA)").unwrap();
     let mut p = lib.params("V1", HvacUnits::default());
@@ -261,6 +266,7 @@ fn a_pipework_part_and_the_models_of_the_drawing_survive_dxf_and_dwg_and_its_app
 
 #[test]
 fn named_networks_with_their_styles_and_a_legend_survive_dxf_and_dwg() {
+    cadcraft_io::dwg_worker::allow_in_process();
     use cadcraft_doc::{PipeLeg, PipeParams, PipeService, network_legend_of, pipe_of};
     let mut d = Drawing::new_metric();
     d.set_network_style("Réseau toiture", Some([1, 2, 3]), Some("NET_DASH")).unwrap();
@@ -292,6 +298,7 @@ fn named_networks_with_their_styles_and_a_legend_survive_dxf_and_dwg() {
 
 #[test]
 fn cables_devices_and_equipment_circuits_survive_dxf_and_dwg_and_their_applications_are_registered() {
+    cadcraft_io::dwg_worker::allow_in_process();
     use cadcraft_doc::{CABLE_APP, CableParams, CableUsage, DEVICE_APP, DeviceKind, DeviceParams, cable_of, device_of};
     let mut d = Drawing::new_metric();
     let mut c = CableParams::new("TD1-C3", CableUsage::Lighting, HvacUnits::default());
@@ -319,6 +326,7 @@ fn cables_devices_and_equipment_circuits_survive_dxf_and_dwg_and_their_applicati
 
 #[test]
 fn control_devices_survive_dxf_and_dwg_and_their_application_is_registered() {
+    cadcraft_io::dwg_worker::allow_in_process();
     use cadcraft_doc::{CONTROL_APP, ControlKind, ControlParams, control_of};
     let mut d = Drawing::new_metric();
     let mut p = ControlParams::new(ControlKind::Controller, "AU1", HvacUnits::default());
@@ -343,6 +351,7 @@ fn control_devices_survive_dxf_and_dwg_and_their_application_is_registered() {
 
 #[test]
 fn the_pages_of_pdfs_attached_on_the_web_are_kept_in_dxf_and_dwg_and_the_pixels_of_files_are_not() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let (w, h) = (6u32, 4u32);
     let pixels = |k: u8| -> Vec<u8> { (0..w * h).flat_map(|i| [(i as u8).wrapping_mul(k), k, 255 - k, 255]).collect() };
     let page = cadcraft_doc::Raster::new(w, h, pixels(9)).expect("a raster");
@@ -361,6 +370,7 @@ fn the_pages_of_pdfs_attached_on_the_web_are_kept_in_dxf_and_dwg_and_the_pixels_
 
 #[test]
 fn the_colours_of_pipes_and_ducts_survive_dxf_and_dwg() {
+    cadcraft_io::dwg_worker::allow_in_process();
     let mut d = Drawing::new_metric();
     d.set_colour_convention(cadcraft_doc::ColourConvention::NfX08100).expect("a convention");
     for name in ["conv.dxf", "conv.dwg"] {
