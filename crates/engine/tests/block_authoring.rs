@@ -470,6 +470,8 @@ fn dynamic_actions_survive_library_and_clipboard_transfers() {
     std::fs::write(&path, cadcraft_io::write_dxf(s.doc().unwrap())).unwrap();
     set(&mut s, &i, "Distance1", "20");
     assert_eq!(corners(&s, &i)[2], (25., 15.));
+    s.execute("rename", &json!({"table":"block","from":"Box","to":"Wood Window"})).unwrap();
+    assert_eq!(cadcraft_engine::doc::dynblock::reference(s.doc().unwrap(), h(&i)).unwrap().definition, "Wood Window");
     s.execute("copyclip", &json!({"handles":[i]})).unwrap();
     let text = clipboard::system_text(&s).unwrap();
     for mode in ["clipboard", "system", "library"] {

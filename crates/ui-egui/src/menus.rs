@@ -174,6 +174,10 @@ fn route_ui_subsystems(app: &mut CadApp, id: &str, params: &Value) -> Option<Res
     if let Some(r) = crate::bvstate::route(app, id, params) {
         return Some(r);
     }
+    if matches!(id, "rename" | "ren") && params.is_null() && app.session.doc().is_ok() {
+        crate::renamedlg::open(app);
+        return Some(Ok(Value::Null));
+    }
     if let Some(r) = crate::blookup::route(app, id, params) {
         return Some(r);
     }
@@ -791,7 +795,11 @@ pub fn tree(app: &CadApp) -> Vec<(String, Vec<Entry>)> {
     };
     for c in cadcraft_engine::command_specs() {
         if !c.menu.is_empty() && crate::catalogue::visible(app, c.id) {
-            add(c.menu, c.label, c.id, c.shortcut, (c.enabled)(&app.session).is_ok());
+            let enabled = (c.enabled)(&app.session).is_ok();
+            add(c.menu, c.label, c.id, c.shortcut, enabled);
+            if c.id == "rename" {
+                add(&["Modify", ""], c.label, c.id, c.shortcut, enabled);
+            }
         }
     }
     for (id, label, menu, sc) in UI_COMMANDS {

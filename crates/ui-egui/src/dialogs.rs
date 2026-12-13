@@ -40,6 +40,7 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
         "commands" => commands(app, ctx, &mut open),
         "bedit" => crate::bedit::dialog(app, ctx, &mut open),
         "bvstate" => crate::bvstate::dialog(app, ctx, &mut open),
+        "rename" => crate::renamedlg::dialog(app, ctx, &mut open),
         "blookuptable" => crate::blookup::dialog(app, ctx, &mut open),
         "bparameter" => crate::bparameter::dialog(app, ctx, &mut open),
         "authoring" => crate::bedit::authoring_dialog(app, ctx, &mut open),
@@ -429,7 +430,7 @@ fn about(ctx: &egui::Context, open: &mut bool) {
                 _ => {
                     ui.heading(crate::tl!("CADCraft"));
                     ui.label(crate::tf!("Version {version}", version = crate::version_text()));
-                    ui.label(crate::tf!("Dievartis fork: {version}", version = "0.13-test.1"));
+                    ui.label(crate::tf!("Dievartis fork: {version}", version = "0.13-test.2"));
                     ui.label(crate::tl!("Computer-aided design and drafting: an open-source, clean-room CAD application written in pure Rust."));
                     ui.add_space(6.0);
                     ui.label(RichText::new(crate::tl!("One of the Crafting Apps by the ArtCraft team and community.")).color(t.text_dim));

@@ -44,6 +44,7 @@ mod drawing_fonts;
 pub mod elecdlg;
 pub mod fault;
 pub mod partlibdlg;
+mod renamedlg;
 pub mod takeoffdlg;
 pub mod titleblockdlg;
 pub mod wallstyledlg;
@@ -461,6 +462,7 @@ pub struct CadApp {
     pub bvstate: bvstate::State,
     /// The Property Lookup Table dialog ([`blookup`]).
     pub blookup: blookup::State,
+    rename_dlg: Option<renamedlg::State>,
 }
 
 /// The numeric keypad's decimal key types a point at the command line, whatever the system's
@@ -600,6 +602,7 @@ impl CadApp {
             updates_rt: updates_ui::Runtime::default(),
             bvstate: bvstate::State::default(),
             blookup: blookup::State::default(),
+            rename_dlg: None,
             pending_pick: None,
         }
     }
@@ -835,7 +838,8 @@ impl CadApp {
             let name = cadcraft_engine::keyboard::latin_keys(first)
                 .filter(|_| !self.session.greek_word_is_a_command(first))
                 .unwrap_or_else(|| first.to_ascii_lowercase());
-            if !first.is_empty() && !json_form && menus::run_ui_command(self, &name, &Value::Null).is_some() {
+            let rename_with_inputs = matches!(name.as_str(), "rename" | "ren") && text.split_whitespace().nth(1).is_some();
+            if !first.is_empty() && !json_form && !rename_with_inputs && menus::run_ui_command(self, &name, &Value::Null).is_some() {
                 return None;
             }
         }
