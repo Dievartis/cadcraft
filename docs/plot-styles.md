@@ -24,11 +24,16 @@ A style can set these:
 
 Colour 7 prints black.
 
-In the Plot Style Manager, choose a colour-dependent table. Under **True Color**, select
-a source colour from the drawing or use the colour picker, then click **Add**. The new row
-appears above the indexed colours. Clear **Object** to choose a replacement colour for
-PDF and SVG plots. For example, setting `#3478B6` to print as `#BF1460` leaves `#3478B7`
+Open the Plot Style Manager with `STYLESMANAGER`. Use **+CTB** for a new colour-dependent
+table or **+STB** for a named table. Click a column heading to sort, drag a divider to
+resize a column or use **Fit columns** to restore automatic widths.
+
+For a colour-dependent table, the drawing's true colours appear automatically above the
+indexed colours. **Show only colors used in the current drawing** filters the rows.
+Click a swatch in the **Color** column and choose **Index Color** or **True Color**.
+For example, setting `#3478B6` to print as `#BF1460` in PDF and SVG leaves `#3478B7`
 and indexed objects unchanged. The source can come from a layer or a block.
+Editing a selected row applies the change to the selected styles.
 
 **Remove** restores the default behaviour. Without an exact entry, a true colour keeps
 its own colour and uses the nearest index style's grayscale, screening, linetype,
@@ -131,7 +136,7 @@ prints as `Normal`. A colour-dependent table ignores the property.
   again). `where` is `folder` or `drawing`: `new` and `load` default to the drawing; `get`, `set`,
   `rename` and `delete` to the drawing's table, else the folder's file. Renaming the file leaves
   the drawings' copies and layouts as they are; renaming the drawing's table moves its layouts. Typed or chosen from **File ▸ Plot Styles...**,
-  it opens the Plot Style Manager dialog. Its **New...** window asks the name, the kind, the
+  it opens the dockable Plot Style Manager palette. Its **New...** window asks the name, the kind, the
   table to start from, a description and where to save it; **Rename...** and **Delete...** work
   on the folder's file or the drawing's table, and the folder's place is shown at the bottom, with **Open folder** to show it in the
   system's file manager.
