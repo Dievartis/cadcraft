@@ -362,6 +362,58 @@ fn pop_window(app: &mut CadApp, ctx: &egui::Context) -> Action {
     action
 }
 
+fn drawing_rgb(d: &cadcraft_doc::Drawing) -> std::collections::BTreeSet<String> {
+    use cadcraft_doc::EntityKind;
+    let mut colors = std::collections::BTreeSet::new();
+    let mut record = |color| {
+        if let cadcraft_color::Color::True(rgb) = color {
+            colors.insert(rgb.hex().to_ascii_uppercase());
+        }
+    };
+    for layer in d.layers.iter() {
+        record(layer.color);
+    }
+    for e in d.model.iter().chain(d.layouts.iter().flat_map(|l| l.entities.iter())).chain(d.blocks.iter().flat_map(|(_, b)| b.entities.iter())) {
+        record(e.common.color);
+        if let EntityKind::Insert(insert) = &e.kind {
+            for a in &insert.attribs {
+                if let Some(color) = a.props.color {
+                    record(color);
+                }
+            }
+        }
+    }
+    colors
+}
+
+fn add_rgb(ui: &mut egui::Ui, d: &cadcraft_doc::Drawing, table: &cadcraft_doc::PlotStyleTable) -> Option<String> {
+    ui.horizontal(|ui| {
+        let ctx = ui.ctx().clone();
+        let mut rgb = temp::<[u8; 3]>(&ctx, "pstyle_rgb").unwrap_or_default();
+        let label = ui.label(crate::tl!("True Color"));
+        let key = |[r, g, b]: [u8; 3]| cadcraft_color::Rgb(r, g, b).hex().to_ascii_uppercase();
+        egui::ComboBox::from_id_salt("pstyle_source")
+            .selected_text(key(rgb))
+            .show_ui(ui, |ui| {
+                for name in drawing_rgb(d) {
+                    if let Some(c) = cadcraft_color::Rgb::parse_hex(&name) {
+                        ui.selectable_value(&mut rgb, [c.0, c.1, c.2], name);
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        ui.color_edit_button_srgb(&mut rgb).accessible_name(crate::tl!("True Color"));
+        set_temp(&ctx, "pstyle_rgb", rgb);
+        let name = key(rgb);
+        if ui.add_enabled(table.by_name(&name).is_none(), egui::Button::new(crate::tl!("Add"))).clicked() {
+            return Some(name);
+        }
+        None
+    })
+    .inner
+}
+
 /// Plot Style Manager window; returns the command (`stylesmanager` or `pagesetup`) to run after drawing.
 fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
     let t = Tokens::get();
@@ -531,8 +583,14 @@ fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
             return;
         };
         let named = !table.is_color_dependent();
+        let split = if named { table.styles.len() } else { cadcraft_doc::CTB_STYLES.min(table.styles.len()) };
+        let (standard, overrides) = table.styles.split_at(split);
+        if !named && let Some(name) = add_rgb(ui, d, table) {
+            action = set(&table.name, json!({"name": name}));
+        }
+        let removable = named || !overrides.is_empty();
         egui::ScrollArea::vertical().id_salt("pstyle_rows").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-            egui::Grid::new("pstyle_grid").striped(true).num_columns(if named { 7 } else { 6 }).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+            egui::Grid::new("pstyle_grid").striped(true).num_columns(if removable { 7 } else { 6 }).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
                 for h in [
                     crate::tl!("Plot style"),
                     crate::tl!("Color"),
@@ -543,11 +601,11 @@ fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                 ] {
                     ui.label(RichText::new(h).strong());
                 }
-                if named {
+                if removable {
                     ui.label("");
                 }
                 ui.end_row();
-                for st in &table.styles {
+                for (idx, st) in overrides.iter().chain(standard).enumerate() {
                     let style = |k: &str, v: Value| json!({ "name": st.name, k: v });
                     ui.label(&st.name);
                     ui.horizontal(|ui| {
@@ -600,7 +658,7 @@ fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
                         }
                     });
                     lineweight.response.accessible_name(cell(crate::tl!("Lineweight")));
-                    if named {
+                    if named || idx < overrides.len() {
                         let normal = st.name.eq_ignore_ascii_case(cadcraft_doc::NORMAL_STYLE);
                         if ui.add_enabled(!normal, egui::Button::new(crate::tl!("Remove"))).clicked() {
                             action = Some(("stylesmanager", json!({ "action": "set", "name": table.name, "removeStyle": st.name })));
@@ -663,4 +721,62 @@ fn window(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) -> Action {
         app.set_status(crate::tf!("Can't open the plot styles folder: {why}", why = e.to_string()).to_string());
     }
     action
+}
+
+#[cfg(test)]
+mod rgb_tests {
+    use super::*;
+    use cadcraft_color::{Color, Rgb};
+    use cadcraft_doc::EntityKind;
+    use cadcraft_doc::{Common, Line, Space};
+    use cadcraft_geom::Vec3;
+
+    #[test]
+    fn exact_rgb_style_reaches_the_preview_and_export() {
+        let mut app = CadApp::new(cadcraft_engine::Session::new(), crate::Services::default());
+        for (x, rgb) in [(0., Rgb(52, 120, 182)), (20., Rgb(52, 120, 183))] {
+            app.session
+                .doc_mut()
+                .unwrap()
+                .add(
+                    &Space::Model,
+                    Common { color: Color::True(rgb), ..Default::default() },
+                    EntityKind::Line(Line { a: Vec3::new(x, 0., 0.), b: Vec3::new(x + 10., 10., 0.) }),
+                )
+                .unwrap();
+        }
+        let names = drawing_rgb(app.session.doc().unwrap());
+        assert!(names.contains("#3478B6") && names.contains("#3478B7"));
+        let table = cadcraft_doc::DEFAULT_CTB;
+        app.run(
+            "stylesmanager",
+            json!({"action":"set","name":table,"style":{"name":"#3478B6","color":"#bf1460","grayscale":false,"lineweight":1.0}}),
+        )
+        .unwrap();
+        let d = app.session.doc().unwrap();
+        let preview = cadcraft_io::plotter::plot(d, &Space::Model, &json!({"output":"png","plotStyleTable":table,"resolution":100})).unwrap();
+        assert!(image::load_from_memory(&preview).unwrap().into_rgb8().pixels().any(|p| p.0 == [191, 20, 96]));
+        let pdf = cadcraft_io::plotter::plot(d, &Space::Model, &json!({"output":"pdf","plotStyleTable":table,"lineweights":true})).unwrap();
+        let (printed, _) = cadcraft_io::pdf_read::read_json(&pdf, &json!({})).unwrap();
+        let colors = drawing_rgb(&printed);
+        assert!(colors.contains("#BF1460") && colors.contains("#3478B7"), "{colors:?}");
+        let bytes = cadcraft_io::plotter::plot(d, &Space::Model, &json!({"output":"svg","plotStyleTable":table})).unwrap();
+        let svg = String::from_utf8(bytes).unwrap().to_lowercase();
+        assert!(svg.contains("#bf1460") && svg.contains("#3478b7") && !svg.contains("#3478b6"), "{svg}");
+        let layout = Space::Paper(d.layouts[0].name.clone());
+        app.session
+            .doc_mut()
+            .unwrap()
+            .add(
+                &layout,
+                Common { color: Color::True(Rgb(52, 120, 182)), ..Default::default() },
+                EntityKind::Line(Line { a: Vec3::new(20., 20., 0.), b: Vec3::new(40., 40., 0.) }),
+            )
+            .unwrap();
+        let bytes = cadcraft_io::plotter::plot(app.session.doc().unwrap(), &layout, &json!({"output":"svg","plotStyleTable":table})).unwrap();
+        assert!(String::from_utf8(bytes).unwrap().to_lowercase().contains("#bf1460"));
+        app.run("stylesmanager", json!({"action":"set","name":table,"removeStyle":"#3478b6"})).unwrap();
+        let restored = cadcraft_doc::plot_style_table(app.session.doc().unwrap(), table).unwrap();
+        assert_eq!(restored.styles.len(), cadcraft_doc::CTB_STYLES);
+    }
 }

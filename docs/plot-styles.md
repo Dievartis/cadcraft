@@ -8,7 +8,7 @@ EXPORTPDF and anything that plots through them). It also applies it to a layout 
 
 | Kind | Picks the style by | Styles |
 |---|---|---|
-| Colour-dependent (`.ctb`) | the object's index colour (a true colour uses its nearest index colour, but the style's `color` does not replace it) | exactly 255, `Color_1` … `Color_255` |
+| Colour-dependent (`.ctb`) | index colour or exact RGB, falling back to the nearest index for other pen settings | `Color_1` … `Color_255` plus optional `#RRGGBB` entries |
 | Named (`.stb`) | the object's **PlotStyle** property | `Normal` first, then any names |
 
 A style can set these:
@@ -24,11 +24,17 @@ A style can set these:
 
 Colour 7 prints black.
 
-An object with a true colour, its own or its layer's, is not given the `color` of a
-colour-dependent table's style: that colour is for index colours. So through a table that
-prints every colour black a true colour still prints in its own colour, and true white stays
-white and still hides what is under it. The other fields of the nearest index colour's style
-(`grayscale`, `screening`, linetype, lineweight, end, join, fill) apply to it.
+In the Plot Style Manager, choose a colour-dependent table. Under **True Color**, select
+a source colour from the drawing or use the colour picker, then click **Add**. The new row
+appears above the indexed colours. Clear **Object** to choose a replacement colour for
+PDF and SVG plots. For example, setting `#3478B6` to print as `#BF1460` leaves `#3478B7`
+and indexed objects unchanged. The source can come from a layer or a block.
+
+**Remove** restores the default behaviour. Without an exact entry, a true colour keeps
+its own colour and uses the nearest index style's grayscale, screening, linetype,
+lineweight, end, join and fill settings. Adding an entry copies those settings once.
+The command equivalent is `style: {"name":"#3478B6","color":"#BF1460"}` with action
+`set`. Use `removeStyle: "#3478B6"` to remove the entry.
 
 ### Line ends, joins and fill patterns
 
@@ -163,7 +169,7 @@ object's" are omitted.
 Reading fixes hostile values:
 
 - Screening is capped at 100 and lineweights at 211.
-- A colour-dependent table always gets 255 styles named `Color_n`.
+- A colour-dependent table always gets 255 styles named `Color_n`, followed by up to 1024 unique RGB entries.
 - A named table gets unique style names (at most 1024), with `Normal` first.
 - Files over 4 MB are refused.
 
