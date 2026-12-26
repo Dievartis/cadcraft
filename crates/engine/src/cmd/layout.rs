@@ -1060,7 +1060,7 @@ fn pagesetup_one(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(m) = p.get("margins") {
         page.margins_mm = super::plotters::explicit_margins(cmd, m, page.width_mm, page.height_mm, page.landscape)?;
     } else if (device_paper || turned.is_some() || p.get("paper").is_some() || p.get("width").is_some())
-        && !super::plotters::valid_page_margins(page.margins_mm, page.width_mm, page.height_mm, page.landscape)
+        && !cadcraft_render::paper::retained_margins_fit(page.margins_mm, page.width_mm, page.height_mm, page.landscape)
     {
         return Err(bad(cmd, "The retained margins leave no printable area on this sheet; adjust the margins"));
     }

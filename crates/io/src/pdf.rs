@@ -424,7 +424,7 @@ pub fn page_for(d: &Drawing, space: &Space, o: &PdfOptions) -> Result<PageSetup>
         page.margins_mm = m;
     } else if space.layout().is_some()
         && original_sheet != (page.width_mm, page.height_mm, page.landscape)
-        && !paper::valid_page_margins(page.margins_mm, page.width_mm, page.height_mm, page.landscape)
+        && !paper::retained_margins_fit(page.margins_mm, page.width_mm, page.height_mm, page.landscape)
     {
         return Err(IoError::Format("Plot margins must leave a printable area".into()));
     }

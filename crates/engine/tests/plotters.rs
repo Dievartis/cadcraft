@@ -644,3 +644,45 @@ fn plotting_smaller_paper_rejects_retained_margins() {
     }));
     assert!(cadcraft_io::pdf::page_for(d, &space, &corrected).is_ok());
 }
+
+#[test]
+fn frame_margins_are_validated_on_each_frame_not_the_device_default() {
+    let mut s = session();
+    let mut params = json!({
+        "layout": "Model", "device": "CADCraft PDF", "paper": "A4", "margins": [0, 110, 0, 110],
+        "pages": [{"paper": "A4", "landscape": false, "window": [[0, 0], [10, 10]]}]
+    });
+    for cmd in ["plot", "exportpdf"] {
+        let opts = plotted(s.execute(cmd, &params).unwrap());
+        assert!(cadcraft_io::plotter::plot(s.doc().unwrap(), &Space::Model, &opts).unwrap().starts_with(b"%PDF"));
+    }
+    // The same margins are invalid for a landscape A4 frame, even in a mixed-orientation job.
+    params["pages"].as_array_mut().unwrap().push(json!({"paper": "A4", "landscape": true, "window": [[0, 0], [10, 10]]}));
+    let opts = plotted(s.execute("plot", &params).unwrap());
+    let err = cadcraft_io::plotter::plot(s.doc().unwrap(), &Space::Model, &opts).unwrap_err();
+    assert!(err.to_string().contains("printable area"), "{err}");
+    params["margins"] = json!([0, -1, 0, 0]);
+    assert!(s.execute("plot", &params).is_err(), "malformed explicit margins are still refused up front");
+}
+
+#[test]
+fn retained_large_margins_are_not_subject_to_the_explicit_input_cap() {
+    let mut s = session();
+    let page = &mut s.doc_mut().unwrap().layouts.by_name_mut("Layout1").unwrap().page;
+    page.device = "None".into();
+    page.landscape = false;
+    page.width_mm = 2000.0;
+    page.height_mm = 6000.0;
+    page.margins_mm = [1200.0, 0.0, 100.0, 0.0];
+
+    // The plotting clamp changes the saved height but leaves a printable area.
+    let space = Space::Paper("Layout1".into());
+    let got = cadcraft_io::pdf::page_for(s.doc().unwrap(), &space, &cadcraft_io::PdfOptions::default()).unwrap();
+    assert_eq!(got.margins_mm, [1200.0, 0.0, 100.0, 0.0]);
+    assert_eq!(got.height_mm, 5080.0);
+
+    s.execute("pagesetup", &json!({"layout":"Layout1","width":2000,"height":4000})).unwrap();
+    assert_eq!(s.doc().unwrap().layout("Layout1").unwrap().page.margins_mm, got.margins_mm);
+    assert!(s.execute("pagesetup", &json!({"layout":"Layout1","width":1000,"height":4000})).is_err());
+    assert!(s.execute("pagesetup", &json!({"layout":"Layout1","margins":[1200,0,100,0]})).is_err());
+}

@@ -222,3 +222,34 @@ fn system_printer_margins_follow_each_sheet_orientation() {
     let page = cadcraft_io::pdf::page_for(s.doc().unwrap(), &Space::Paper("Layout1".into()), &cadcraft_io::PdfOptions::from_json(&opts)).unwrap();
     assert_eq!(page.margins_mm, [4.0, 1.0, 2.0, 3.0]);
 }
+
+#[test]
+fn resolved_driver_page_matches_the_print_after_saved_margins_change() {
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = session();
+    let dev = printers().pop().unwrap();
+    s.execute("pagesetup", &json!({"layout":"Layout1","device":"Office_T120","paper":"Roll 24 in","landscape":true})).unwrap();
+    let saved = &mut s.doc_mut().unwrap().layouts.by_name_mut("Layout1").unwrap().page;
+    saved.paper = "Old roll name".into();
+    saved.width_mm += 0.2;
+    saved.margins_mm = [9.0; 4];
+
+    let effective = cadcraft_engine::cmd::plotters::system_printer_page(&dev, saved).unwrap();
+    assert_eq!(effective.paper, "Roll 24 in");
+    assert_eq!(effective.margins_mm, [4.0, 1.0, 2.0, 3.0]);
+    // The dialog names the resolved driver media in the actual print request.
+    s.execute(
+        "plot",
+        &json!({
+            "layout": "Layout1", "device": dev.name, "paper": effective.paper, "landscape": effective.landscape, "margins": [9, 9, 9, 9]
+        }),
+    )
+    .unwrap();
+    let opts = JOBS.lock().unwrap().pop().unwrap().4;
+    let page = cadcraft_io::pdf::page_for(s.doc().unwrap(), &Space::Paper("Layout1".into()), &cadcraft_io::PdfOptions::from_json(&opts)).unwrap();
+    assert_eq!(
+        (page.width_mm, page.height_mm, page.landscape, page.margins_mm),
+        (effective.width_mm, effective.height_mm, effective.landscape, effective.margins_mm)
+    );
+    assert_eq!(s.doc().unwrap().layout("Layout1").unwrap().page.margins_mm, [9.0; 4]);
+}

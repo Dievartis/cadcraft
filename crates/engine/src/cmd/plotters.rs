@@ -438,6 +438,18 @@ fn printer_paper<'a>(dev: &'a PlotterConfig, name: &str, width_mm: f64, height_m
     device_paper(dev, name).filter(same).or_else(|| dev.papers.iter().filter(same).find(bordered)).or_else(|| dev.papers.iter().find(same))
 }
 
+/// Resolve the paper and oriented printable area a dialog will use for a system printer.
+/// Match the printer's real media by name and size, or by size alone, just as printing does.
+pub fn system_printer_page(dev: &PlotterConfig, page: &PageSetup) -> Option<PageSetup> {
+    if !dev.system {
+        return None;
+    }
+    let paper = printer_paper(dev, &page.paper, page.width_mm, page.height_mm)?;
+    let mut page = page.clone();
+    set_paper(&mut page, paper);
+    Some(page)
+}
+
 /// A paper's stored portrait margins on the landscape sheet: the sheet's axes swap, so left and
 /// right become bottom and top (#1266).
 pub fn landscape_margins([l, b, r, t]: [f64; 4]) -> [f64; 4] {
@@ -704,9 +716,9 @@ pub(crate) fn plot_options(s: &Session, p: &Value, cmd: &str) -> Result<Value> {
         // A virtual plotter's defaults yield to the margins explicitly chosen for this sheet.
         // System printers still use the printable area reported by the driver.
         let margins = match p.get("margins").filter(|m| !m.is_null() && !dev.system) {
-            // Several saved layouts can have different orientations. Only the renderer
-            // knows the final orientation of each one.
-            Some(m) if several && requested_orientation.is_none() => read_margins(cmd, m)?,
+            // Each frame supplies its own sheet. Several saved layouts can also have different
+            // orientations. Only the renderer knows their final printable area.
+            Some(m) if p.get("pages").is_some() || (several && requested_orientation.is_none()) => read_margins(cmd, m)?,
             Some(m) => explicit_margins(cmd, m, pp.width, pp.height, landscape)?,
             None => {
                 if dev.system {

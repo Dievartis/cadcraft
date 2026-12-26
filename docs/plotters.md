@@ -149,7 +149,8 @@ In the file name, characters other than letters, digits, spaces and `-_()+,` bec
   margins become the layout's printable area. With a file-output device or `None`, the
   Page Setup Manager lets one layout's four margins be edited directly in millimetres.
   The Plot dialog also offers these margins for a single plot, or Apply to Layout saves them
-  with its page setup. System printers use the driver's printable area. Without `paper`,
+  with its page setup. System printers show the currently resolved driver paper's printable
+  area in the read-only margins and single-sheet Plot preview. Without `paper`,
   a device change keeps the current paper if the device has it, else takes the device's
   default paper. A device change
   also takes the device's orientation unless `landscape` is given. `device: "None"` clears it.
@@ -159,7 +160,10 @@ In the file name, characters other than letters, digits, spaces and `-_()+,` bec
     Explicit `margins` override virtual-device defaults; for a list of sheets without explicit
     margins, layouts keep their saved margins. System printers ignore caller margins and
     orient the selected driver paper's margins separately for each sheet. If a layout keeps
-    its paper, its saved margins turn with an orientation change.
+    its paper, its saved margins turn with an orientation change. A batch using unchanged
+    saved layouts (and its preview) uses the same legacy-margin recovery as a direct plot;
+    newly requested margins or retained margins on a changed sheet must leave a printable area.
+    For `pages` frame jobs, requested margins are checked on each frame's own sheet.
   - A model-space plot without `paper`, `width` and `height` uses the device's default paper and
     orientation.
   - For Model plots, `center` defaults to `true`, preserving the existing centered output. Set
