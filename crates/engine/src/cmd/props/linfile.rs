@@ -49,8 +49,7 @@ fn read(text: &str, names: &str, out: &mut Loaded) -> Vec<Linetype> {
     keep
 }
 
-/// Put `lt` into `d`: added, or replacing the definition of the same name when `reload`.
-fn put(d: &mut Drawing, lt: Linetype, reload: bool, out: &mut Loaded) {
+fn warn_missing_style(d: &Drawing, lt: &Linetype, out: &mut Loaded) {
     for e in &lt.pattern {
         if let Some(st) = e.style.as_deref()
             && d.text_style(st).is_none()
@@ -59,6 +58,11 @@ fn put(d: &mut Drawing, lt: Linetype, reload: bool, out: &mut Loaded) {
             break;
         }
     }
+}
+
+/// Put `lt` into `d`: added, or replacing the definition of the same name when `reload`.
+fn put(d: &mut Drawing, lt: Linetype, reload: bool, out: &mut Loaded) {
+    warn_missing_style(d, &lt, out);
     match d.linetypes.by_name_mut(&lt.name) {
         Some(old) if reload => {
             out.reloaded.push(old.name.clone());
@@ -84,9 +88,26 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("linetype", format!("no linetype matching `{names}` in {source}")));
     }
     let reload = bool_or(p, "reload", false);
-    let d = s.doc_mut()?;
-    for lt in found {
-        put(d, lt, reload, &mut out);
+    let d = s.doc()?;
+    if let Some(cur) = str_param(p, "current")
+        && !["bylayer", "byblock"].contains(&cur.to_ascii_lowercase().as_str())
+        && d.linetype(cur).is_none()
+        && !found.iter().any(|lt| lt.name.eq_ignore_ascii_case(cur))
+    {
+        return Err(bad("linetype", format!("linetype `{cur}` is not loaded")));
+    }
+    if reload || found.iter().any(|lt| d.linetype(&lt.name).is_none()) {
+        let d = s.doc_mut()?;
+        for lt in found {
+            put(d, lt, reload, &mut out);
+        }
+    } else {
+        for lt in &found {
+            warn_missing_style(d, lt, &mut out);
+            if let Some(old) = d.linetype(&lt.name) {
+                out.kept.push(old.name.clone());
+            }
+        }
     }
     // Setting the current linetype and the listing are LINETYPE's own.
     let mut rest = p.clone();

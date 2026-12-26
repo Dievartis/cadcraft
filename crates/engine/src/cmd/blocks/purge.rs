@@ -258,7 +258,9 @@ fn linetypes_in_use(d: &Drawing) -> impl Iterator<Item = String> + '_ {
     let layers = d.layers.iter().map(|l| l.linetype.clone());
     let dims = d.dim_styles.iter().flat_map(|t| [t.dim_linetype.clone(), t.ext_linetype1.clone(), t.ext_linetype2.clone()]);
     let mlines = d.mline_styles.iter().flat_map(|t| t.elements.iter().map(|e| e.linetype.clone()));
-    objects.chain(graphics).chain(inside).chain(layers).chain(dims).chain(mlines)
+    let saved_layers = d.layer_states.iter().flat_map(|s| s.layers.iter()).map(|l| l.linetype.clone());
+    let copies = super::super::layer::linetypes_in_copies(d);
+    objects.chain(graphics).chain(inside).chain(layers).chain(saved_layers).chain(copies).chain(dims).chain(mlines)
 }
 
 /// Names of the unused objects of a named kind, in table order. This is PURGE's scan; `USAGE`
@@ -353,6 +355,17 @@ fn matching(d: &Drawing, kind: Kind, names: &str) -> Vec<String> {
 fn call(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
     let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     (spec.run)(s, p)
+}
+
+/// Remove exactly one unused linetype, checking before starting an undoable edit.
+pub(in crate::cmd) fn delete_linetype(s: &mut Session, name: &str) -> Result<Value> {
+    if !candidates(s.doc()?, Kind::Linetypes).iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        return Err(bad("linetype", "the linetype is current, reserved, in use or does not exist"));
+    }
+    if !purge_one(s, Kind::Linetypes, name)? {
+        return Err(bad("linetype", "linetype no longer exists"));
+    }
+    Ok(json!({"name":name}))
 }
 
 /// Purge one named object. `false` when it is in use after all (or gone).
